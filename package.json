@@ -1,0 +1,20 @@
+{
+  "name": "day-scholar",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DAY SCHOLAR — 3D Psychological Horror Survival Adventure Game",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}
