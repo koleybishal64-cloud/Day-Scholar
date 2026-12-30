@@ -1,26 +1,55 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { AbilitySystem } from '../core/AbilitySystem';
 import { AudioManager } from '../core/AudioManager';
 import { CollisionWorld } from '../core/CollisionWorld';
+import {
+  applyPbrDetailPass,
+  createHorrorGradePass,
+  decorateBossEnvironmentRealism,
+  EnvironmentLightingManager
+} from '../core/GraphicsPipeline';
 import { InputManager } from '../core/InputManager';
+import { updateWetFloorUniforms } from '../core/ReflectiveFloorShader';
 import { SaveManager } from '../core/SaveManager';
 import { SettingsManager } from '../core/SettingsManager';
 import { BOSS_DEFINITIONS, BOSS_ORDER } from '../data/bossData';
+import {
+  NIGHTMARE_DIALOGUES,
+  NIGHTMARE_ITEMS,
+  NIGHTMARE_OBJECTIVES
+} from '../data/nightmareData';
 import { DIALOGUES, ITEMS, OBJECTIVES } from '../data/storyData';
 import { BossEntity } from '../entities/BossEntity';
+import { DrownedProfessorBoss } from '../entities/DrownedProfessorBoss';
 import { GatekeeperAI } from '../entities/EnemyAI';
+import { HeadmasterBoss } from '../entities/HeadmasterBoss';
+import { LastStudentBoss } from '../entities/LastStudentBoss';
+import { MemoryEaterBoss } from '../entities/MemoryEaterBoss';
 import { PlayerController } from '../entities/PlayerController';
+import { PuppetMasterBoss } from '../entities/PuppetMasterBoss';
+import { TheOneWaitingBoss } from '../entities/TheOneWaitingBoss';
+import { WardenBoss } from '../entities/WardenBoss';
+import { AdminTowerScene } from '../environments/AdminTowerScene';
 import { AuditoriumScene } from '../environments/AuditoriumScene';
 import { BedroomScene } from '../environments/BedroomScene';
 import { BusRideScene } from '../environments/BusRideScene';
 import { BusStopScene } from '../environments/BusStopScene';
 import { CollegeCampus } from '../environments/CollegeCampus';
 import { DimensionScene } from '../environments/DimensionScene';
+import { ExamBlockScene } from '../environments/ExamBlockScene';
+import { FinalNightmareScene } from '../environments/FinalNightmareScene';
+import { FloodedLabScene } from '../environments/FloodedLabScene';
 import { HospitalScene } from '../environments/HospitalScene';
+import { HostelScene } from '../environments/HostelScene';
+import { InfiniteLibraryScene } from '../environments/InfiniteLibraryScene';
 import { LibraryScene } from '../environments/LibraryScene';
+import { NightmareHubScene } from '../environments/NightmareHubScene';
+import { TheatreScene } from '../environments/TheatreScene';
+import { createSharedPbrMaps, type PbrDetailMaps } from '../environments/textures';
 import {
   QUALITY_PRESETS,
   type AbilityId,
@@ -32,11 +61,15 @@ import {
   type HidingSpot,
   type Interactable,
   type InventoryItem,
+  type NightmareBossId,
+  type ObjectiveData,
+  type PlayerUpgrades,
   type SceneId
 } from '../types';
 import { UIManager } from '../ui/UIManager';
 
 interface ActiveScene {
+  group?: THREE.Group;
   getInteractables(): Interactable[];
   update(dt: number, elapsed: number, playerPos?: THREE.Vector3): void;
   dispose(): void;
@@ -49,6 +82,11 @@ export class Game {
   private readonly camera: THREE.PerspectiveCamera;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
+  private readonly envLighting: EnvironmentLightingManager;
+  private readonly sharedPbr: PbrDetailMaps;
+  private activeWetFloors: THREE.ShaderMaterial[] = [];
+  private damagePostPulse = 0;
 
   private readonly settingsManager = new SettingsManager();
   private readonly saveManager = new SaveManager();
@@ -66,9 +104,37 @@ export class Game {
   private auditoriumRef: AuditoriumScene | null = null;
   private dimensionRef: DimensionScene | null = null;
   private hospitalRef: HospitalScene | null = null;
+  private examBlockRef: ExamBlockScene | null = null;
+  private lastStudentBoss: LastStudentBoss | null = null;
+  private hostelRef: HostelScene | null = null;
+  private wardenBoss: WardenBoss | null = null;
+  private floodedLabRef: FloodedLabScene | null = null;
+  private drownedBoss: DrownedProfessorBoss | null = null;
+  private theatreRef: TheatreScene | null = null;
+  private puppetBoss: PuppetMasterBoss | null = null;
+  private infLibRef: InfiniteLibraryScene | null = null;
+  private memoryEaterBoss: MemoryEaterBoss | null = null;
+  private adminTowerRef: AdminTowerScene | null = null;
+  private headmasterBoss: HeadmasterBoss | null = null;
+  private finalSceneRef: FinalNightmareScene | null = null;
+  private finalBoss: TheOneWaitingBoss | null = null;
+  private finalTruthSolved = false;
+  private voidFallCooldown = 0;
+  private objectiveErased = false;
+  private realityTiltTimer = 0;
   private activeBoss: BossEntity | null = null;
   private activeBossId: BossId = 'roll_caller';
   private bossesDefeated = new Set<BossId>();
+  private nightmareDefeated = new Set<NightmareBossId>();
+  private secretsFound = new Set<string>();
+  private upgrades: PlayerUpgrades = {
+    echoSenseUpgraded: false,
+    staminaUpgraded: false,
+    pulseBreakUpgraded: false,
+    mindflareMastered: false,
+    memoryResistAdvanced: false,
+    finalUpgrade: false
+  };
   private currentSceneId: SceneId = 'campus';
 
   private settings: GameSettings;
@@ -111,6 +177,8 @@ export class Game {
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.1, 160);
+    this.envLighting = new EnvironmentLightingManager(this.renderer);
+    this.sharedPbr = createSharedPbrMaps();
     this.input = new InputManager(canvas);
 
     this.ui = new UIManager(uiRoot, vignette, this.settings, {
@@ -121,7 +189,17 @@ export class Game {
       onReturnToMenu: () => this.returnToMenu(),
       onRetryCheckpoint: () => this.retryAfterGameOver(),
       onSelectBoss: (bossId) => this.launchBossFight(bossId),
+      onSelectNightmare: (target) => this.launchNightmareTarget(target),
       onStartFinale: (scene) => this.startFinaleScene(scene),
+      onClockPuzzleSolved: () => this.handleClockPuzzleSolved(),
+      onClockPuzzleTick: () => this.audio.playClockTick(),
+      onKeypadPuzzleSolved: () => this.handleHostelKeypadSolved(),
+      onCircuitPuzzleSolved: () => this.handleLabCircuitSolved(),
+      onStagePuzzleSolved: () => this.handleTheatreStageSolved(),
+      onMemoryPuzzleSolved: () => this.handleMemoryPuzzleSolved(),
+      onAdminPuzzleSolved: () => this.handleAdminPuzzleSolved(),
+      onFinalTruthSolved: () => this.handleFinalTruthSolved(),
+      onFinalChoiceSelected: (choice) => this.handleFinalChoice(choice),
       onSettingsChange: (patch) => this.updateSettings(patch),
       onAdvanceDialogue: () => this.advanceDialogue(),
       onUiClick: () => {
@@ -155,6 +233,8 @@ export class Game {
     this.gatekeeper.dispose(this.scene);
     this.abilities.dispose();
     this.audio.dispose();
+    this.envLighting.dispose();
+    this.sharedPbr.dispose();
     this.composer?.dispose();
     this.renderer.dispose();
   }
@@ -164,7 +244,42 @@ export class Game {
       this.activeBoss.dispose();
       this.activeBoss = null;
     }
+    if (this.lastStudentBoss) {
+      this.lastStudentBoss.dispose();
+      this.lastStudentBoss = null;
+    }
+    if (this.wardenBoss) {
+      this.wardenBoss.dispose();
+      this.wardenBoss = null;
+    }
+    if (this.drownedBoss) {
+      this.drownedBoss.dispose();
+      this.drownedBoss = null;
+    }
+    if (this.puppetBoss) {
+      this.puppetBoss.dispose();
+      this.puppetBoss = null;
+    }
+    if (this.memoryEaterBoss) {
+      this.memoryEaterBoss.dispose();
+      this.memoryEaterBoss = null;
+    }
+    if (this.headmasterBoss) {
+      this.headmasterBoss.dispose();
+      this.headmasterBoss = null;
+    }
+    if (this.finalBoss) {
+      this.finalBoss.dispose();
+      this.finalBoss = null;
+    }
+    this.finalTruthSolved = false;
+    this.objectiveErased = false;
+    this.realityTiltTimer = 0;
     this.ui.updateBossHud(null);
+  }
+
+  private getObjective(id: string): ObjectiveData {
+    return NIGHTMARE_OBJECTIVES[id] ?? OBJECTIVES[id] ?? OBJECTIVES.explore_campus;
   }
 
   private loadScene(id: SceneId, showPlayer = true): void {
@@ -177,6 +292,13 @@ export class Game {
       this.auditoriumRef = null;
       this.dimensionRef = null;
       this.hospitalRef = null;
+      this.examBlockRef = null;
+      this.hostelRef = null;
+      this.floodedLabRef = null;
+      this.theatreRef = null;
+      this.infLibRef = null;
+      this.adminTowerRef = null;
+      this.finalSceneRef = null;
     }
 
     this.activeHideSpot = null;
@@ -250,6 +372,304 @@ export class Game {
       this.activeScene = hosp;
       this.hospitalRef = hosp;
       this.player.root.visible = false;
+    } else if (id === 'nightmare_hub') {
+      this.activeScene = new NightmareHubScene(
+        this.scene,
+        this.collision,
+        {
+          onTalkAria: () => this.handleTalkAriaHub(),
+          onInteractDoor: (doorId, unlocked, implemented) =>
+            this.handleInteractNightmareDoor(doorId, unlocked, implemented),
+          onReturnSurface: () => this.handleReturnToSurfaceCampus()
+        },
+        this.nightmareDefeated
+      );
+      this.player.setState(0, 0, 8.2, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'exam_block') {
+      const exam = new ExamBlockScene(
+        this.scene,
+        this.collision,
+        {
+          onPickupSheet1: () => this.handleExamSheet1(),
+          onPickupSheet2: () => this.handleExamSheet2(),
+          onPickupFinalSheet: () => this.handleExamFinalSheet(),
+          onOpenClockPuzzle: () => this.handleOpenClockPuzzle(),
+          onInspectSecretPhoto: () => this.handleExamSecretPhoto(),
+          onInspectSecretTape: () => this.handleExamSecretTape(),
+          onInspectDeskClue: () => this.startDialogue(NIGHTMARE_DIALOGUES.exam_empty_desk_clue),
+          onToggleHide: (spot) => this.handleToggleHide(spot),
+          onTearCorruptedSheet: () => this.handleTearCorruptedSheet(),
+          onExitExamBlock: () => this.enterNightmareHub(false)
+        },
+        {
+          hasSheet1: this.completedIds.has('exam_sheet_1'),
+          hasSheet2: this.completedIds.has('exam_sheet_2'),
+          safeUnlocked: this.completedIds.has('exam_clock_solved'),
+          bossDefeated: this.nightmareDefeated.has('last_student')
+        }
+      );
+      this.activeScene = exam;
+      this.examBlockRef = exam;
+      this.lastStudentBoss = new LastStudentBoss(this.scene);
+      if (this.nightmareDefeated.has('last_student')) {
+        this.lastStudentBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 14.0, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'hostel_block') {
+      const hostel = new HostelScene(
+        this.scene,
+        this.collision,
+        {
+          onPickupKey102: () => this.handleHostelKey102(),
+          onUnlockRoom102: () => this.handleHostelUnlock102(),
+          onRescueStudent: () => this.handleHostelRescueStudent(),
+          onRestorePower: () => this.handleHostelRestorePower(),
+          onOpenSecurityKeypad: () => this.handleOpenHostelKeypad(),
+          onInspectSecretDiary: () => this.handleHostelSecretDiary(),
+          onInspectSecretTape: () => this.handleHostelSecretTape(),
+          onToggleHide: (spot) => this.handleToggleHide(spot),
+          onSmashRelay: (idx) => this.handleSmashHostelRelay(idx),
+          onExitHostel: () => this.enterNightmareHub(false)
+        },
+        {
+          hasKey102: this.completedIds.has('hostel_key_102'),
+          room102Unlocked: this.completedIds.has('hostel_102_open'),
+          studentRescued: this.completedIds.has('hostel_student_rescued'),
+          powerRestored: this.completedIds.has('hostel_power_on'),
+          bossDefeated: this.nightmareDefeated.has('warden')
+        }
+      );
+      this.activeScene = hostel;
+      this.hostelRef = hostel;
+      this.wardenBoss = new WardenBoss(this.scene);
+      if (this.nightmareDefeated.has('warden')) {
+        this.wardenBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 14.0, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'flooded_lab') {
+      const lab = new FloodedLabScene(
+        this.scene,
+        this.collision,
+        {
+          onActivatePumpA: () => this.handleLabPump('A'),
+          onActivatePumpB: () => this.handleLabPump('B'),
+          onOpenCircuitPuzzle: () => this.handleOpenLabCircuit(),
+          onReadNote1: () => {
+            this.addInventoryItem(NIGHTMARE_ITEMS.lab_notes_1);
+            this.startDialogue(NIGHTMARE_DIALOGUES.lab_note_1);
+          },
+          onReadNote2: () => {
+            this.addInventoryItem(NIGHTMARE_ITEMS.lab_notes_2);
+            this.startDialogue(NIGHTMARE_DIALOGUES.lab_note_2);
+          },
+          onInspectSecretTape: () => {
+            this.secretsFound.add('lab_tape');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_lab_tape);
+            this.startDialogue(NIGHTMARE_DIALOGUES.lab_secret_tape);
+          },
+          onInspectSecretMemo: () => {
+            this.secretsFound.add('lab_memo');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_hod_memo);
+            this.startDialogue(NIGHTMARE_DIALOGUES.lab_secret_memo);
+          },
+          onPullDrainValve: () => this.handleLabDrainValve(),
+          onTriggerOverload: () => this.handleLabOverload(),
+          onLurkerHit: () => {
+            this.audio.playWaterSurge();
+            this.handlePlayerHit(20, 'Water Lurker grabbed you! Use dry steel platforms or [2] Pulse Break!');
+          },
+          onExitLab: () => this.enterNightmareHub(false)
+        },
+        {
+          pumpA: this.completedIds.has('lab_pump_a'),
+          pumpB: this.completedIds.has('lab_pump_b'),
+          circuitSolved: this.completedIds.has('lab_circuit_solved'),
+          bossDefeated: this.nightmareDefeated.has('drowned_professor')
+        }
+      );
+      this.activeScene = lab;
+      this.floodedLabRef = lab;
+      this.drownedBoss = new DrownedProfessorBoss(this.scene);
+      if (this.nightmareDefeated.has('drowned_professor')) {
+        this.drownedBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0.55, 11.4, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'theatre_workshop') {
+      const cutList: number[] = [];
+      [0, 1, 2].forEach((n) => {
+        if (this.completedIds.has(`th_string_${n}`)) cutList.push(n);
+      });
+      const theatre = new TheatreScene(
+        this.scene,
+        this.collision,
+        {
+          onInspectFakePuppet: () => {
+            this.audio.playPuppetClatter();
+            this.player.stats.stress = Math.min(100, this.player.stats.stress + 12);
+            this.startDialogue(NIGHTMARE_DIALOGUES.theatre_fake_puppet);
+          },
+          onInspectRealMemory: () => {
+            this.audio.playRitualChime();
+            this.addInventoryItem(NIGHTMARE_ITEMS.theatre_script);
+            this.startDialogue(NIGHTMARE_DIALOGUES.theatre_real_memory);
+          },
+          onCutString: (idx) => this.handleTheatreCutString(idx),
+          onOpenStageConsole: () => this.handleOpenTheatreConsole(),
+          onInspectSecretLedger: () => {
+            this.secretsFound.add('th_ledger');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_carver_ledger);
+            this.startDialogue(NIGHTMARE_DIALOGUES.theatre_secret_ledger);
+          },
+          onInspectSecretScript: () => {
+            this.secretsFound.add('th_script');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_act_iv);
+            this.startDialogue(NIGHTMARE_DIALOGUES.theatre_secret_script);
+          },
+          onDestroyWinch: (idx) => this.handleDestroyTheatreWinch(idx),
+          onPatrolHit: () => {
+            this.audio.playPuppetClatter();
+            this.handlePlayerHit(20, 'Wooden Puppet struck you! Use [2] Pulse Break II to stun patrols!');
+          },
+          onExitTheatre: () => this.enterNightmareHub(false)
+        },
+        {
+          cutStrings: cutList,
+          stagePuzzleSolved: this.completedIds.has('th_stage_solved'),
+          bossDefeated: this.nightmareDefeated.has('puppet_master')
+        }
+      );
+      this.activeScene = theatre;
+      this.theatreRef = theatre;
+      this.puppetBoss = new PuppetMasterBoss(this.scene);
+      if (this.nightmareDefeated.has('puppet_master')) {
+        this.puppetBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 13.5, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'infinite_library') {
+      const gens: number[] = [];
+      [0, 1, 2].forEach((n) => {
+        if (this.completedIds.has(`il_gen_${n}`)) gens.push(n);
+      });
+      const inf = new InfiniteLibraryScene(
+        this.scene,
+        this.collision,
+        {
+          onCollectGenuine: (idx) => this.handleInfLibGenuine(idx),
+          onTouchFakeMemory: () => {
+            this.audio.playMemoryGlitch();
+            this.handlePlayerHit(18, 'False memory burned your mind! Use [1] Echo Sense II!');
+            this.startDialogue(NIGHTMARE_DIALOGUES.memlib_fake_memory);
+          },
+          onOpenReconstructAltar: () => this.handleOpenMemoryAltar(),
+          onInspectSecretRedacted: () => {
+            this.secretsFound.add('il_redacted');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_redacted_vol);
+            this.startDialogue(NIGHTMARE_DIALOGUES.memlib_secret_redacted);
+          },
+          onInspectSecretAria: () => {
+            this.secretsFound.add('il_aria_book');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_aria_book);
+            this.startDialogue(NIGHTMARE_DIALOGUES.memlib_secret_aria);
+          },
+          onIgniteTrueBeacon: (idx) => this.handleIgniteMemoryBeacon(idx),
+          onExitLibrary: () => this.enterNightmareHub(false)
+        },
+        {
+          genuineIds: gens,
+          reconstructed: this.completedIds.has('il_reconstructed'),
+          bossDefeated: this.nightmareDefeated.has('memory_eater')
+        }
+      );
+      this.activeScene = inf;
+      this.infLibRef = inf;
+      this.memoryEaterBoss = new MemoryEaterBoss(this.scene);
+      if (this.nightmareDefeated.has('memory_eater')) {
+        this.memoryEaterBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 13.8, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'admin_tower') {
+      const docs: number[] = [];
+      [0, 1, 2].forEach((n) => {
+        if (this.completedIds.has(`at_doc_${n}`)) docs.push(n);
+      });
+      const brks: number[] = [];
+      [0, 1].forEach((n) => {
+        if (this.completedIds.has(`at_breaker_${n}`)) brks.push(n);
+      });
+      const at = new AdminTowerScene(
+        this.scene,
+        this.collision,
+        {
+          onCollectDoc: (idx) => this.handleAdminDoc(idx),
+          onFlipBreaker: (idx) => this.handleAdminBreaker(idx),
+          onOpenExecutiveTerminal: () => this.handleOpenAdminTerminal(),
+          onInspectSecretTape: () => {
+            this.secretsFound.add('at_tape');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_headmaster_tape);
+            this.startDialogue(NIGHTMARE_DIALOGUES.admin_secret_tape);
+          },
+          onInspectSecretIntake: () => {
+            this.secretsFound.add('at_intake');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_dev_intake);
+            this.startDialogue(NIGHTMARE_DIALOGUES.admin_secret_intake);
+          },
+          onHackOverrideConsole: (idx) => this.handleAdminOverrideConsole(idx),
+          onExitTower: () => this.enterNightmareHub(false)
+        },
+        {
+          docIds: docs,
+          breakerIds: brks,
+          terminalSolved: this.completedIds.has('at_terminal_solved'),
+          bossDefeated: this.nightmareDefeated.has('headmaster')
+        }
+      );
+      this.activeScene = at;
+      this.adminTowerRef = at;
+      this.headmasterBoss = new HeadmasterBoss(this.scene);
+      if (this.nightmareDefeated.has('headmaster')) {
+        this.headmasterBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 14.2, Math.PI);
+      this.player.setFlashlight(true);
+    } else if (id === 'final_nightmare') {
+      const cleared: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        if (this.completedIds.has(`fn_shrine_${i}`)) cleared.push(i);
+      }
+      const fn = new FinalNightmareScene(
+        this.scene,
+        this.collision,
+        {
+          onCompleteShrine: (idx) => this.handleFinalShrine(idx),
+          onTalkShiftingNpc: (who) => this.handleFinalShiftingNpc(who),
+          onInspectAriaNote: () => {
+            this.secretsFound.add('fn_aria_note');
+            this.addInventoryItem(NIGHTMARE_ITEMS.secret_aria_truth);
+            this.startDialogue(NIGHTMARE_DIALOGUES.final_aria_shift);
+          },
+          onConfrontWaiting: () => this.handleConfrontWaiting(),
+          onAlignTruthSeal: (idx) => this.handleAlignTruthSeal(idx),
+          onExitFinal: () => this.enterNightmareHub(false)
+        },
+        {
+          shrineIds: cleared,
+          bossDefeated: this.nightmareDefeated.has('the_one_waiting')
+        }
+      );
+      this.activeScene = fn;
+      this.finalSceneRef = fn;
+      this.finalBoss = new TheOneWaitingBoss(this.scene);
+      if (this.nightmareDefeated.has('the_one_waiting')) {
+        this.finalBoss.setAlreadyDefeated();
+      }
+      this.player.setState(0, 0, 14.8, Math.PI);
+      this.player.setFlashlight(true);
     } else {
       const campus = new CollegeCampus(this.scene, this.collision, {
         onInteractNoticeBoard: () => this.handleNoticeBoard(),
@@ -284,8 +704,36 @@ export class Game {
       this.syncHorrorState();
     }
 
-    const preset = QUALITY_PRESETS[this.settings.quality];
-    this.activeScene.setShadowMapSize?.(preset.shadowMapSize, preset.shadows);
+    // Apply AAA PBR normal/roughness micro-detail, bespoke reference-grade boss arena props & PMREM IBL!
+    this.activeWetFloors = [];
+    if (this.activeScene.group) {
+      this.activeWetFloors = decorateBossEnvironmentRealism(id, this.activeScene.group);
+      if (this.campusRef) {
+        this.activeWetFloors.push(...this.campusRef.getWetFloorMaterials());
+      }
+      const envKind =
+        id === 'bedroom' || id === 'bus_stop' || id === 'bus_ride' || id === 'hospital'
+          ? 'day'
+          : id === 'campus'
+            ? this.atmosphere
+            : 'subterranean';
+      applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind);
+    }
+    this.syncEnvironmentLighting();
+    this.applyQualityPreset();
+  }
+
+  private syncEnvironmentLighting(): void {
+    const mode =
+      this.currentSceneId === 'bedroom' ||
+      this.currentSceneId === 'bus_stop' ||
+      this.currentSceneId === 'bus_ride' ||
+      this.currentSceneId === 'hospital'
+        ? 'day'
+        : this.currentSceneId === 'campus'
+          ? this.atmosphere
+          : 'subterranean';
+    this.scene.environment = this.envLighting.getEnvTexture(mode);
   }
 
   private syncHorrorState(): void {
@@ -452,7 +900,1253 @@ export class Game {
       this.spawnBoss(this.activeBossId);
       return;
     }
+    if (this.currentSceneId === 'exam_block') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      this.activeHideSpot = null;
+      this.ui.setHidingOverlay(false);
+      this.player.root.visible = true;
+      const inCombat = this.lastStudentBoss?.mode === 'combat';
+      if (inCombat && this.lastStudentBoss && this.examBlockRef) {
+        this.player.setState(0, 0, -5.0, 0);
+        this.lastStudentBoss.startCombat();
+        this.examBlockRef.setBossFightMode(true);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Last Student!');
+      } else {
+        this.player.setState(0, 0, 13.5, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'hostel_block') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      this.activeHideSpot = null;
+      this.ui.setHidingOverlay(false);
+      this.player.root.visible = true;
+      const inCombat = this.wardenBoss?.mode === 'combat';
+      if (inCombat && this.wardenBoss && this.hostelRef) {
+        this.player.setState(0, 0, -10.8, 0);
+        this.wardenBoss.startCombat();
+        this.hostelRef.setBossFightMode(true);
+        this.hostelRef.setRelaysActive(true);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Warden!');
+      } else {
+        this.player.setState(0, 0, 13.8, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'flooded_lab') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      const inCombat = this.drownedBoss?.mode === 'combat';
+      if (inCombat && this.drownedBoss && this.floodedLabRef) {
+        this.player.setState(0, 0.55, 11.0, Math.PI);
+        this.drownedBoss.startCombat();
+        this.floodedLabRef.setBossFightMode(true);
+        this.floodedLabRef.setDrainValveReady(true);
+        this.floodedLabRef.setWaterTarget(0.55);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Drowned Professor!');
+      } else {
+        this.player.setState(0, 0.55, 11.4, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'theatre_workshop') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      const inCombat = this.puppetBoss?.mode === 'combat';
+      if (inCombat && this.puppetBoss && this.theatreRef) {
+        this.player.setState(0, 0, 6.0, Math.PI);
+        this.puppetBoss.startCombat();
+        this.theatreRef.setBossFightMode(true);
+        this.theatreRef.setWinchesActive(true);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Puppet Master!');
+      } else {
+        this.player.setState(0, 0, 13.5, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'infinite_library') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      this.objectiveErased = false;
+      const inCombat = this.memoryEaterBoss?.mode === 'combat';
+      if (inCombat && this.memoryEaterBoss && this.infLibRef) {
+        this.player.setState(0, 0, 10.5, Math.PI);
+        this.memoryEaterBoss.startCombat();
+        this.infLibRef.setBossFightMode(true);
+        this.infLibRef.setBeaconsActive(true);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Memory Eater!');
+      } else {
+        this.player.setState(0, 0, 13.8, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'admin_tower') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      this.realityTiltTimer = 0;
+      const inCombat = this.headmasterBoss?.mode === 'combat';
+      if (inCombat && this.headmasterBoss && this.adminTowerRef) {
+        this.player.setState(0, 0, 9.5, Math.PI);
+        this.headmasterBoss.startCombat();
+        this.adminTowerRef.setBossFightMode(true);
+        this.adminTowerRef.setOverridesActive(true);
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying battle against The Headmaster!');
+      } else {
+        this.player.setState(0, 0, 14.2, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
+    if (this.currentSceneId === 'final_nightmare') {
+      this.player.stats.health = 100;
+      this.player.stats.stress = 20;
+      this.finalTruthSolved = false;
+      const inCombat = this.finalBoss?.mode === 'combat';
+      if (inCombat && this.finalBoss && this.finalSceneRef) {
+        this.player.setState(0, 0, 9.5, Math.PI);
+        this.finalSceneRef.resetArenaFragments();
+        this.finalSceneRef.setBossFightMode(true);
+        this.finalBoss.startCombat();
+        this.abilities.resetCooldowns();
+        this.resumeGame();
+        this.ui.showToast('Retrying final battle against The One Who Was Waiting!');
+      } else {
+        this.player.setState(0, 0, 14.8, Math.PI);
+        this.resumeGame();
+      }
+      return;
+    }
     this.continueSavedGame();
+  }
+
+  private launchNightmareTarget(target: 'hub' | NightmareBossId): void {
+    this.audio.unlock();
+    this.abilitiesUnlocked = true;
+    this.abilities.unlockAll(true);
+    this.abilities.applyUpgrades(this.upgrades);
+    this.player.setStaminaUpgraded(this.upgrades.staminaUpgraded);
+    this.atmosphere = 'horror';
+    if (target === 'hub') {
+      this.enterNightmareHub(true);
+    } else if (target === 'last_student') {
+      this.enterExamBlock();
+    } else if (target === 'warden') {
+      this.enterHostelBlock();
+    } else if (target === 'drowned_professor') {
+      this.enterFloodedLab();
+    } else if (target === 'puppet_master') {
+      this.enterTheatreWorkshop();
+    } else if (target === 'memory_eater') {
+      this.enterInfiniteLibrary();
+    } else if (target === 'headmaster') {
+      this.enterAdminTower();
+    } else if (target === 'the_one_waiting') {
+      this.enterFinalNightmare();
+    }
+  }
+
+  private enterNightmareHub(showIntro: boolean): void {
+    this.currentObjectiveId = this.nightmareDefeated.has('the_one_waiting')
+      ? 'hub_all_cleared'
+      : this.nightmareDefeated.has('headmaster')
+        ? 'hub_door6_cleared'
+      : this.nightmareDefeated.has('memory_eater')
+        ? 'hub_door5_cleared'
+      : this.nightmareDefeated.has('puppet_master')
+        ? 'hub_door4_cleared'
+        : this.nightmareDefeated.has('drowned_professor')
+          ? 'hub_door3_cleared'
+          : this.nightmareDefeated.has('warden')
+            ? 'hub_door2_cleared'
+            : this.nightmareDefeated.has('last_student')
+              ? 'hub_door1_cleared'
+              : this.completedIds.has('hub_met_aria')
+                ? 'hub_enter_door1'
+                : 'hub_speak_aria';
+
+    this.transitionTo('nightmare_hub', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 8.2, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Sanctum of Seven Doors');
+        if (showIntro && !this.completedIds.has('hub_met_aria')) {
+          this.completedIds.add('hub_met_aria');
+          this.currentObjectiveId = 'hub_enter_door1';
+          this.startDialogue(NIGHTMARE_DIALOGUES.hub_wakeup);
+        }
+      }
+    });
+  }
+
+  private handleTalkAriaHub(): void {
+    this.audio.playInteract();
+    this.completedIds.add('hub_met_aria');
+    if (!this.nightmareDefeated.has('last_student')) {
+      this.currentObjectiveId = 'hub_enter_door1';
+    }
+    this.startDialogue(NIGHTMARE_DIALOGUES.hub_wakeup);
+  }
+
+  private handleInteractNightmareDoor(doorId: NightmareBossId, unlocked: boolean, implemented: boolean): void {
+    if (!unlocked) {
+      this.audio.playGateSlam();
+      this.startDialogue(NIGHTMARE_DIALOGUES.hub_door_locked);
+      return;
+    }
+    if (!implemented) {
+      this.audio.playBellRing();
+      this.startDialogue(NIGHTMARE_DIALOGUES.hub_door_coming_soon);
+      return;
+    }
+    if (doorId === 'last_student') {
+      this.enterExamBlock();
+    } else if (doorId === 'warden') {
+      this.enterHostelBlock();
+    } else if (doorId === 'drowned_professor') {
+      this.enterFloodedLab();
+    } else if (doorId === 'puppet_master') {
+      this.enterTheatreWorkshop();
+    } else if (doorId === 'memory_eater') {
+      this.enterInfiniteLibrary();
+    } else if (doorId === 'headmaster') {
+      this.enterAdminTower();
+    } else if (doorId === 'the_one_waiting') {
+      this.enterFinalNightmare();
+    }
+  }
+
+  private handleReturnToSurfaceCampus(): void {
+    this.audio.playRitualChime();
+    this.transitionTo('campus', {
+      atmosphere: 'horror',
+      spawn: { x: -12.6, y: 0, z: 3.8, yaw: Math.PI * 0.5 },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+      }
+    });
+  }
+
+  private enterExamBlock(): void {
+    this.audio.playDoorCreak();
+    // If replaying after defeating boss, reset exam puzzle flags so Boss 1 is replayable cleanly!
+    if (this.nightmareDefeated.has('last_student')) {
+      this.completedIds.delete('exam_sheet_1');
+      this.completedIds.delete('exam_sheet_2');
+      this.completedIds.delete('exam_clock_solved');
+      this.nightmareDefeated.delete('last_student');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = this.completedIds.has('exam_clock_solved')
+      ? 'exam_take_final_sheet'
+      : 'exam_explore';
+
+    this.transitionTo('exam_block', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 14.0, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door I — Examination Block');
+        this.startDialogue(NIGHTMARE_DIALOGUES.exam_intro);
+      }
+    });
+  }
+
+  private handleExamSheet1(): void {
+    this.completedIds.add('exam_sheet_1');
+    this.addInventoryItem(NIGHTMARE_ITEMS.sheet_1);
+    if (this.completedIds.has('exam_sheet_2')) {
+      this.currentObjectiveId = 'exam_clock_puzzle';
+    }
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_found_sheet_1, () => {
+      this.resumeGame();
+      this.saveCheckpoint('Exam Block — Sheet I');
+    });
+  }
+
+  private handleExamSheet2(): void {
+    this.completedIds.add('exam_sheet_2');
+    this.addInventoryItem(NIGHTMARE_ITEMS.sheet_2);
+    if (this.completedIds.has('exam_sheet_1')) {
+      this.currentObjectiveId = 'exam_clock_puzzle';
+    }
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_found_sheet_2, () => {
+      this.resumeGame();
+      this.saveCheckpoint('Exam Block — Sheet II');
+    });
+  }
+
+  private handleExamSecretPhoto(): void {
+    this.secretsFound.add('exam_photo');
+    this.addInventoryItem(NIGHTMARE_ITEMS.secret_photo);
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_secret_photo);
+  }
+
+  private handleExamSecretTape(): void {
+    this.secretsFound.add('exam_tape');
+    this.addInventoryItem(NIGHTMARE_ITEMS.secret_confession);
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_secret_tape);
+  }
+
+  private handleOpenClockPuzzle(): void {
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openClockPuzzle();
+  }
+
+  private handleClockPuzzleSolved(): void {
+    this.audio.playKeyUnlock();
+    this.completedIds.add('exam_clock_solved');
+    this.examBlockRef?.unlockSafe();
+    this.currentObjectiveId = 'exam_take_final_sheet';
+    this.saveCheckpoint('Exam Block — Safe Unlocked');
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_clock_unlocked);
+  }
+
+  private handleExamFinalSheet(): void {
+    this.addInventoryItem(NIGHTMARE_ITEMS.sheet_3);
+    this.audio.playGateSlam();
+    this.audio.playBossIntro();
+    this.currentObjectiveId = 'exam_boss_fight';
+    this.examBlockRef?.setBossFightMode(true);
+    this.lastStudentBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 90);
+    this.saveCheckpoint('Boss I — The Last Student');
+    this.startDialogue(NIGHTMARE_DIALOGUES.exam_boss_intro);
+  }
+
+  private handleTearCorruptedSheet(): void {
+    if (!this.lastStudentBoss || this.lastStudentBoss.mode !== 'combat') return;
+    this.audio.playWoodCrash();
+    this.examBlockRef?.setCorruptedSheetExposed(false);
+    this.damageLastStudent(65, 3.2, 0, true, 'TORE CORRUPTED SHEET!');
+  }
+
+  private damageLastStudent(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.lastStudentBoss || this.lastStudentBoss.mode !== 'combat') return;
+    if (exposeSec > 0) {
+      this.lastStudentBoss.expose(exposeSec);
+      this.examBlockRef?.setCorruptedSheetExposed(true);
+    }
+    if (stunSec > 0) this.lastStudentBoss.stun(stunSec);
+
+    const res = this.lastStudentBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.24 : 0.14;
+      this.shakeIntensity = res.critical ? 0.14 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'IDENTITY EXPOSED ' : ''}-${res.dealt} HP to The Last Student!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playBossDefeat();
+      this.examBlockRef?.setBossFightMode(false);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('last_student');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.echoSenseUpgraded = true;
+      this.abilities.applyUpgrades(this.upgrades);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 12;
+      this.currentObjectiveId = 'exam_exit';
+      this.saveCheckpoint('Defeated The Last Student — Echo Sense II');
+      this.startDialogue(NIGHTMARE_DIALOGUES.exam_boss_defeat);
+    }
+  }
+
+  // --- BOSS 2: THE WARDEN (ABANDONED COLLEGE HOSTEL) ---
+
+  private enterHostelBlock(): void {
+    this.audio.playDoorCreak();
+    if (this.nightmareDefeated.has('warden')) {
+      this.completedIds.delete('hostel_key_102');
+      this.completedIds.delete('hostel_102_open');
+      this.completedIds.delete('hostel_student_rescued');
+      this.completedIds.delete('hostel_power_on');
+      this.nightmareDefeated.delete('warden');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = 'hostel_explore';
+    this.transitionTo('hostel_block', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 14.0, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door II — Abandoned Hostel');
+        this.audio.playIntercomStatic();
+        this.startDialogue(NIGHTMARE_DIALOGUES.hostel_intro);
+      }
+    });
+  }
+
+  private handleHostelKey102(): void {
+    this.completedIds.add('hostel_key_102');
+    this.addInventoryItem(NIGHTMARE_ITEMS.hostel_key_102);
+    this.currentObjectiveId = 'hostel_rescue';
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_found_key_102, () => {
+      this.resumeGame();
+      this.saveCheckpoint('Hostel — Found Room 102 Key');
+    });
+  }
+
+  private handleHostelUnlock102(): void {
+    if (!this.completedIds.has('hostel_key_102')) {
+      this.audio.playGateSlam();
+      this.startDialogue(NIGHTMARE_DIALOGUES.hostel_room_102_locked);
+      return;
+    }
+    this.audio.playKeyUnlock();
+    this.completedIds.add('hostel_102_open');
+    this.hostelRef?.unlockRoom102();
+    this.ui.showToast('Unlocked Room 102!');
+  }
+
+  private handleHostelRescueStudent(): void {
+    this.audio.playRitualChime();
+    this.completedIds.add('hostel_student_rescued');
+    if (this.completedIds.has('hostel_power_on')) {
+      this.currentObjectiveId = 'hostel_keypad';
+    }
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_rescue_student, () => {
+      this.resumeGame();
+      this.saveCheckpoint('Hostel — Student Memory Freed');
+    });
+  }
+
+  private handleHostelRestorePower(): void {
+    this.audio.playPowerSwitch();
+    this.audio.playIntercomStatic();
+    this.completedIds.add('hostel_power_on');
+    this.hostelRef?.restorePower();
+    this.currentObjectiveId = 'hostel_keypad';
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_power_restored, () => {
+      this.resumeGame();
+      this.saveCheckpoint('Hostel — Electricity Restored');
+    });
+  }
+
+  private handleHostelSecretDiary(): void {
+    this.secretsFound.add('hostel_diary');
+    this.addInventoryItem(NIGHTMARE_ITEMS.secret_warden_diary);
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_secret_diary);
+  }
+
+  private handleHostelSecretTape(): void {
+    this.secretsFound.add('hostel_tape');
+    this.audio.playIntercomStatic();
+    this.addInventoryItem(NIGHTMARE_ITEMS.secret_curfew_tape);
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_secret_tape);
+  }
+
+  private handleOpenHostelKeypad(): void {
+    if (!this.hostelRef?.isPowerRestored()) {
+      this.audio.playClockTick();
+      this.startDialogue(NIGHTMARE_DIALOGUES.hostel_console_no_power);
+      return;
+    }
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openKeypadPuzzle();
+  }
+
+  private handleHostelKeypadSolved(): void {
+    this.audio.playKeyUnlock();
+    this.audio.playWardenWhistle();
+    this.audio.playBossIntro();
+    this.addInventoryItem(NIGHTMARE_ITEMS.hostel_records);
+    this.currentObjectiveId = 'hostel_boss';
+    this.hostelRef?.setBossFightMode(true);
+    this.hostelRef?.setRelaysActive(true);
+    this.wardenBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 95);
+    this.saveCheckpoint('Boss II — The Warden');
+    this.startDialogue(NIGHTMARE_DIALOGUES.hostel_boss_intro);
+  }
+
+  private handleSmashHostelRelay(idx: number): void {
+    if (!this.wardenBoss || this.wardenBoss.mode !== 'combat') return;
+    this.audio.playPowerSwitch();
+    this.audio.playWoodCrash();
+    this.hostelRef?.disableRelay(idx);
+    this.hostelRef?.setLockdownBarrier(false);
+    this.hostelRef?.setBlackout(false);
+    this.damageWarden(58, 3.2, 6.5, true, 'OVERLOADED SECURITY RELAY!');
+  }
+
+  private damageWarden(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.wardenBoss || this.wardenBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.wardenBoss.expose(exposeSec);
+    if (stunSec > 0) this.wardenBoss.stun(stunSec);
+
+    const res = this.wardenBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.25 : 0.14;
+      this.shakeIntensity = res.critical ? 0.15 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'SECURITY BREACHED ' : ''}-${res.dealt} HP to The Warden!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playBellRing();
+      this.audio.playBossDefeat();
+      this.hostelRef?.setBossFightMode(false);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('warden');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.staminaUpgraded = true;
+      this.player.setStaminaUpgraded(true);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 12;
+      this.currentObjectiveId = 'hostel_exit';
+      this.saveCheckpoint('Defeated The Warden — Sprint Stamina II');
+      this.startDialogue(NIGHTMARE_DIALOGUES.hostel_boss_defeat);
+    }
+  }
+
+  // --- BOSS 3: THE DROWNED PROFESSOR (FLOODED SCIENCE LABORATORY) ---
+
+  private enterFloodedLab(): void {
+    this.audio.playDoorCreak();
+    if (this.nightmareDefeated.has('drowned_professor')) {
+      this.completedIds.delete('lab_pump_a');
+      this.completedIds.delete('lab_pump_b');
+      this.completedIds.delete('lab_circuit_solved');
+      this.nightmareDefeated.delete('drowned_professor');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = 'lab_pumps';
+    this.transitionTo('flooded_lab', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0.55, z: 11.4, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door III — Flooded Lab');
+        this.audio.playWaterSurge();
+        this.startDialogue(NIGHTMARE_DIALOGUES.lab_intro);
+      }
+    });
+  }
+
+  private handleLabPump(which: 'A' | 'B'): void {
+    this.audio.playPowerSwitch();
+    this.audio.playWaterSurge();
+    this.completedIds.add(which === 'A' ? 'lab_pump_a' : 'lab_pump_b');
+    if (this.floodedLabRef?.areBothPumpsOn()) {
+      this.currentObjectiveId = 'lab_circuit';
+      this.startDialogue(NIGHTMARE_DIALOGUES.lab_all_pumps_done, () => {
+        this.resumeGame();
+        this.saveCheckpoint('Flooded Lab — Drainage Online');
+      });
+    } else {
+      this.startDialogue(NIGHTMARE_DIALOGUES.lab_pump_done);
+    }
+  }
+
+  private handleOpenLabCircuit(): void {
+    if (!this.floodedLabRef?.areBothPumpsOn()) {
+      this.audio.playElectricZap();
+      this.startDialogue(NIGHTMARE_DIALOGUES.lab_circuit_locked);
+      return;
+    }
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openCircuitPuzzle();
+  }
+
+  private handleLabCircuitSolved(): void {
+    this.audio.playPowerSwitch();
+    this.audio.playGlassShatter();
+    this.audio.playWaterSurge();
+    this.audio.playBossIntro();
+    this.completedIds.add('lab_circuit_solved');
+    this.currentObjectiveId = 'lab_boss';
+    this.floodedLabRef?.shatterGlassTank();
+    this.floodedLabRef?.setBossFightMode(true);
+    this.floodedLabRef?.setWaterTarget(0.58);
+    this.floodedLabRef?.setDrainValveReady(true);
+    this.drownedBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 95);
+    this.saveCheckpoint('Boss III — The Drowned Professor');
+    this.startDialogue(NIGHTMARE_DIALOGUES.lab_boss_intro);
+  }
+
+  private handleLabDrainValve(): void {
+    if (!this.floodedLabRef || !this.drownedBoss || this.drownedBoss.mode !== 'combat') return;
+    this.audio.playPowerSwitch();
+    this.audio.playWaterSurge();
+    this.floodedLabRef.setWaterTarget(0.08);
+    this.floodedLabRef.setDrainValveReady(false);
+    this.floodedLabRef.setOverloadReady(true);
+    this.ui.showToast('Water drained! Hit the OVERLOAD MACHINE [E] on the North Deck!');
+  }
+
+  private handleLabOverload(): void {
+    if (!this.floodedLabRef || !this.drownedBoss || this.drownedBoss.mode !== 'combat') return;
+    this.audio.playElectricZap();
+    this.audio.playPowerSwitch();
+    this.floodedLabRef.setOverloadReady(false);
+    this.damageDrownedBoss(72, 3.6, 6.5, true, 'EXPERIMENT MACHINE OVERLOADED!');
+  }
+
+  private damageDrownedBoss(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.drownedBoss || this.drownedBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.drownedBoss.expose(exposeSec);
+    if (stunSec > 0) this.drownedBoss.stun(stunSec);
+
+    const res = this.drownedBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.26 : 0.14;
+      this.shakeIntensity = res.critical ? 0.16 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'OVERLOAD CRIT ' : ''}-${res.dealt} HP to The Drowned Professor!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playBossDefeat();
+      this.floodedLabRef?.setBossFightMode(false);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('drowned_professor');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.pulseBreakUpgraded = true;
+      this.abilities.applyUpgrades(this.upgrades);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 12;
+      this.currentObjectiveId = 'lab_exit';
+      this.saveCheckpoint('Defeated The Drowned Professor — Pulse Break II');
+      this.startDialogue(NIGHTMARE_DIALOGUES.lab_boss_defeat);
+    }
+  }
+
+  // --- BOSS 4: THE PUPPET MASTER (ABANDONED THEATRE & PUPPET WORKSHOP) ---
+
+  private enterTheatreWorkshop(): void {
+    this.audio.playDoorCreak();
+    if (this.nightmareDefeated.has('puppet_master')) {
+      this.completedIds.delete('th_string_0');
+      this.completedIds.delete('th_string_1');
+      this.completedIds.delete('th_string_2');
+      this.completedIds.delete('th_stage_solved');
+      this.nightmareDefeated.delete('puppet_master');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = 'theatre_strings';
+    this.transitionTo('theatre_workshop', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 13.5, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door IV — Abandoned Theatre');
+        this.audio.playPuppetClatter();
+        this.startDialogue(NIGHTMARE_DIALOGUES.theatre_intro);
+      }
+    });
+  }
+
+  private handleTheatreCutString(idx: number): void {
+    this.audio.playStringSnap();
+    this.completedIds.add(`th_string_${idx}`);
+    if (this.theatreRef?.allStringsCut()) {
+      this.currentObjectiveId = 'theatre_stage_puzzle';
+      this.startDialogue(NIGHTMARE_DIALOGUES.theatre_all_strings_cut, () => {
+        this.resumeGame();
+        this.saveCheckpoint('Theatre — All 3 Strings Cut');
+      });
+    } else {
+      this.startDialogue(NIGHTMARE_DIALOGUES.theatre_string_cut);
+    }
+  }
+
+  private handleOpenTheatreConsole(): void {
+    if (!this.theatreRef?.allStringsCut()) {
+      this.audio.playStringSnap();
+      this.startDialogue(NIGHTMARE_DIALOGUES.theatre_console_locked);
+      return;
+    }
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openStagePuzzle();
+  }
+
+  private handleTheatreStageSolved(): void {
+    this.audio.playStringSnap();
+    this.audio.playBossIntro();
+    this.completedIds.add('th_stage_solved');
+    this.currentObjectiveId = 'theatre_boss';
+    this.theatreRef?.raiseCurtain();
+    this.theatreRef?.setBossFightMode(true);
+    this.theatreRef?.setWinchesActive(true);
+    this.puppetBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 95);
+    this.saveCheckpoint('Boss IV — The Puppet Master');
+    this.startDialogue(NIGHTMARE_DIALOGUES.theatre_boss_intro);
+  }
+
+  private handleDestroyTheatreWinch(idx: number): void {
+    if (!this.puppetBoss || this.puppetBoss.mode !== 'combat') return;
+    this.audio.playStringSnap();
+    this.audio.playWoodCrash();
+    this.theatreRef?.disableWinch(idx);
+    this.damagePuppetBoss(70, 3.6, 7.0, true, 'DESTROYED STAGE WINCH!');
+  }
+
+  private damagePuppetBoss(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.puppetBoss || this.puppetBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.puppetBoss.expose(exposeSec);
+    if (stunSec > 0) this.puppetBoss.stun(stunSec);
+
+    const res = this.puppetBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.26 : 0.14;
+      this.shakeIntensity = res.critical ? 0.16 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'STRINGS SEVERED ' : ''}-${res.dealt} HP to The Puppet Master!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playStringSnap();
+      this.audio.playBossDefeat();
+      this.theatreRef?.setBossFightMode(false);
+      this.theatreRef?.showLoneEndingPuppet(true);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('puppet_master');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.mindflareMastered = true;
+      this.abilities.applyUpgrades(this.upgrades);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 14;
+      this.currentObjectiveId = 'theatre_exit';
+      this.saveCheckpoint('Defeated The Puppet Master — Mindflare II');
+      this.startDialogue(NIGHTMARE_DIALOGUES.theatre_boss_defeat);
+    }
+  }
+
+  // --- BOSS 5: THE MEMORY EATER (INFINITE LIBRARY OF MEMORIES) ---
+
+  private enterInfiniteLibrary(): void {
+    this.audio.playDoorCreak();
+    if (this.nightmareDefeated.has('memory_eater')) {
+      this.completedIds.delete('il_gen_0');
+      this.completedIds.delete('il_gen_1');
+      this.completedIds.delete('il_gen_2');
+      this.completedIds.delete('il_reconstructed');
+      this.nightmareDefeated.delete('memory_eater');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = 'memlib_collect';
+    this.transitionTo('infinite_library', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 13.8, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door V — Infinite Library');
+        this.audio.playShelfShift();
+        this.startDialogue(NIGHTMARE_DIALOGUES.memlib_intro);
+      }
+    });
+  }
+
+  private handleInfLibGenuine(idx: number): void {
+    this.audio.playRitualChime();
+    this.completedIds.add(`il_gen_${idx}`);
+    const item =
+      idx === 0
+        ? NIGHTMARE_ITEMS.genuine_mem_1
+        : idx === 1
+          ? NIGHTMARE_ITEMS.genuine_mem_2
+          : NIGHTMARE_ITEMS.genuine_mem_3;
+    this.addInventoryItem(item);
+    if (this.infLibRef?.allGenuineFound()) {
+      this.currentObjectiveId = 'memlib_reconstruct';
+      this.startDialogue(NIGHTMARE_DIALOGUES.memlib_all_genuine_found, () => {
+        this.resumeGame();
+        this.saveCheckpoint('Infinite Library — 3 Genuine Memories');
+      });
+    } else {
+      this.startDialogue(NIGHTMARE_DIALOGUES.memlib_genuine_found);
+    }
+  }
+
+  private handleOpenMemoryAltar(): void {
+    if (!this.infLibRef?.allGenuineFound()) {
+      this.audio.playMemoryGlitch();
+      this.startDialogue(NIGHTMARE_DIALOGUES.memlib_altar_locked);
+      return;
+    }
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openMemoryPuzzle();
+  }
+
+  private handleMemoryPuzzleSolved(): void {
+    this.audio.playRitualChime();
+    this.audio.playBossIntro();
+    this.completedIds.add('il_reconstructed');
+    this.currentObjectiveId = 'memlib_boss';
+    this.objectiveErased = false;
+    this.infLibRef?.setBossFightMode(true);
+    this.infLibRef?.setBeaconsActive(true);
+    this.memoryEaterBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 95);
+    this.saveCheckpoint('Boss V — The Memory Eater');
+    this.startDialogue(NIGHTMARE_DIALOGUES.memlib_boss_intro);
+  }
+
+  private handleIgniteMemoryBeacon(idx: number): void {
+    if (!this.memoryEaterBoss || this.memoryEaterBoss.mode !== 'combat') return;
+    this.audio.playRitualChime();
+    this.infLibRef?.disableBeacon(idx);
+    this.objectiveErased = false;
+    this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+    this.damageMemoryEater(78, 3.6, 7.5, true, 'GENUINE MEMORY BEACON IGNITED!');
+  }
+
+  private damageMemoryEater(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.memoryEaterBoss || this.memoryEaterBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.memoryEaterBoss.expose(exposeSec);
+    if (stunSec > 0) this.memoryEaterBoss.stun(stunSec);
+
+    const res = this.memoryEaterBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.26 : 0.14;
+      this.shakeIntensity = res.critical ? 0.16 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'MEMORY EXPOSED ' : ''}-${res.dealt} HP to The Memory Eater!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playBossDefeat();
+      this.objectiveErased = false;
+      this.infLibRef?.setBossFightMode(false, true);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('memory_eater');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.memoryResistAdvanced = true;
+      this.abilities.applyUpgrades(this.upgrades);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 10;
+      this.currentObjectiveId = 'memlib_exit';
+      this.saveCheckpoint('Defeated The Memory Eater — Memory Resist II');
+      this.startDialogue(NIGHTMARE_DIALOGUES.memlib_boss_defeat);
+    }
+  }
+
+  // --- BOSS 6: THE HEADMASTER (THE BURIED ADMINISTRATIVE TOWER) ---
+
+  private enterAdminTower(): void {
+    this.audio.playDoorCreak();
+    if (this.nightmareDefeated.has('headmaster')) {
+      this.completedIds.delete('at_doc_0');
+      this.completedIds.delete('at_doc_1');
+      this.completedIds.delete('at_doc_2');
+      this.completedIds.delete('at_breaker_0');
+      this.completedIds.delete('at_breaker_1');
+      this.completedIds.delete('at_terminal_solved');
+      this.nightmareDefeated.delete('headmaster');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.currentObjectiveId = 'admin_explore';
+    this.transitionTo('admin_tower', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 14.2, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door VI — Buried Admin Tower');
+        this.audio.playCameraAlarm();
+        this.startDialogue(NIGHTMARE_DIALOGUES.admin_intro);
+      }
+    });
+  }
+
+  private handleAdminDoc(idx: number): void {
+    this.audio.playItemPickup();
+    this.completedIds.add(`at_doc_${idx}`);
+    const item =
+      idx === 0
+        ? NIGHTMARE_ITEMS.admin_doc_1
+        : idx === 1
+          ? NIGHTMARE_ITEMS.admin_doc_2
+          : NIGHTMARE_ITEMS.admin_doc_3;
+    const seq =
+      idx === 0
+        ? NIGHTMARE_DIALOGUES.admin_doc_1
+        : idx === 1
+          ? NIGHTMARE_DIALOGUES.admin_doc_2
+          : NIGHTMARE_DIALOGUES.admin_doc_3;
+    this.addInventoryItem(item);
+
+    if (this.adminTowerRef?.isReadyForTerminal()) {
+      this.currentObjectiveId = 'admin_password';
+      this.startDialogue(seq, () => {
+        this.startDialogue(NIGHTMARE_DIALOGUES.admin_all_ready, () => {
+          this.resumeGame();
+          this.saveCheckpoint('Admin Tower — Terminal Ready');
+        });
+      });
+    } else {
+      this.startDialogue(seq);
+    }
+  }
+
+  private handleAdminBreaker(idx: number): void {
+    this.audio.playPowerSwitch();
+    this.completedIds.add(`at_breaker_${idx}`);
+    if (this.adminTowerRef?.isReadyForTerminal()) {
+      this.currentObjectiveId = 'admin_password';
+      this.startDialogue(NIGHTMARE_DIALOGUES.admin_all_ready, () => {
+        this.resumeGame();
+        this.saveCheckpoint('Admin Tower — Surveillance Disabled');
+      });
+    } else {
+      this.startDialogue(NIGHTMARE_DIALOGUES.admin_breaker_off);
+    }
+  }
+
+  private handleOpenAdminTerminal(): void {
+    if (!this.adminTowerRef?.isReadyForTerminal()) {
+      const c = this.adminTowerRef?.getProgressCounts() ?? { docs: 0, breakers: 0 };
+      this.audio.playCameraAlarm();
+      this.ui.showToast(`Need 3 Files (${c.docs}/3) & 2 Security Breakers (${c.breakers}/2)!`);
+      this.startDialogue(NIGHTMARE_DIALOGUES.admin_terminal_locked);
+      return;
+    }
+    this.audio.playClockTick();
+    this.setMode('paused');
+    this.ui.openAdminPuzzle();
+  }
+
+  private handleAdminPuzzleSolved(): void {
+    this.audio.playKeyUnlock();
+    this.audio.playBossIntro();
+    this.completedIds.add('at_terminal_solved');
+    this.currentObjectiveId = 'admin_boss';
+    this.adminTowerRef?.setBossFightMode(true);
+    this.adminTowerRef?.setOverridesActive(true);
+    this.headmasterBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = Math.max(this.player.stats.health, 100);
+    this.saveCheckpoint('Boss VI — The Headmaster');
+    this.startDialogue(NIGHTMARE_DIALOGUES.admin_boss_intro);
+  }
+
+  private handleAdminOverrideConsole(idx: number): void {
+    if (!this.headmasterBoss || this.headmasterBoss.mode !== 'combat') return;
+    this.audio.playPowerSwitch();
+    this.adminTowerRef?.disableOverride(idx);
+    this.adminTowerRef?.shatterLockdowns();
+    this.damageHeadmaster(85, 3.8, 8.0, true, 'SECURITY OVERRIDE HACKED!');
+  }
+
+  private damageHeadmaster(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.headmasterBoss || this.headmasterBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.headmasterBoss.expose(exposeSec);
+    if (stunSec > 0) this.headmasterBoss.stun(stunSec);
+
+    const res = this.headmasterBoss.takeDamage(baseDamage, bypassExposure);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.28 : 0.14;
+      this.shakeIntensity = res.critical ? 0.17 : 0.08;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'EXPOSED ' : ''}-${res.dealt} HP to The Headmaster!`
+      );
+    }
+
+    if (res.justDefeated) {
+      this.audio.playBossDefeat();
+      this.realityTiltTimer = 0;
+      this.adminTowerRef?.setBossFightMode(false, true);
+      this.ui.updateBossHud(null);
+      this.nightmareDefeated.add('headmaster');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+      this.upgrades.finalUpgrade = true;
+      this.abilities.applyUpgrades(this.upgrades);
+      this.player.stats.health = 100;
+      this.player.stats.stress = 8;
+      this.currentObjectiveId = 'admin_exit';
+      this.saveCheckpoint('Defeated The Headmaster — Final Ability Upgrade');
+      this.startDialogue(NIGHTMARE_DIALOGUES.admin_boss_defeat);
+    }
+  }
+
+  // --- BOSS 7: THE ONE WHO WAS WAITING (FINAL NIGHTMARE + CLINIC ENDING) ---
+
+  private enterFinalNightmare(): void {
+    this.audio.playDoorCreak();
+    if (!this.upgrades.finalUpgrade && this.nightmareDefeated.has('headmaster')) {
+      this.upgrades.finalUpgrade = true;
+      this.abilities.applyUpgrades(this.upgrades);
+    }
+    if (this.nightmareDefeated.has('the_one_waiting')) {
+      for (let i = 0; i < 7; i++) this.completedIds.delete(`fn_shrine_${i}`);
+      this.nightmareDefeated.delete('the_one_waiting');
+      this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    }
+    this.finalTruthSolved = false;
+    this.currentObjectiveId = 'final_challenges';
+    this.transitionTo('final_nightmare', {
+      atmosphere: 'horror',
+      spawn: { x: 0, y: 0, z: 14.8, yaw: Math.PI },
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.saveCheckpoint('Door VII — Final Nightmare');
+        this.audio.playMirrorShatter();
+        this.startDialogue(NIGHTMARE_DIALOGUES.final_intro);
+      }
+    });
+  }
+
+  private handleFinalShrine(idx: number): void {
+    this.audio.playRitualChime();
+    this.completedIds.add(`fn_shrine_${idx}`);
+    const count = this.finalSceneRef?.getShrineCount() ?? 0;
+    if (idx === 6) {
+      this.addInventoryItem(NIGHTMARE_ITEMS.pond_truth_shard);
+    }
+    if (this.finalSceneRef?.allShrinesCleared()) {
+      this.currentObjectiveId = 'final_confront';
+      this.audio.playMirrorShatter();
+      this.startDialogue(NIGHTMARE_DIALOGUES.final_all_shrines, () => {
+        this.resumeGame();
+        this.saveCheckpoint('Final Nightmare — All 7 Challenges Complete');
+      });
+    } else {
+      this.ui.showToast(`Memory Challenges Awakened: ${count} / 7`);
+      if (count === 1 || count === 4) {
+        this.startDialogue(NIGHTMARE_DIALOGUES.final_shrine_cleared);
+      }
+    }
+  }
+
+  private handleFinalShiftingNpc(who: 'kunal' | 'ishan' | 'shetal' | 'aria'): void {
+    this.audio.playMemoryGlitch();
+    const seq =
+      who === 'kunal'
+        ? NIGHTMARE_DIALOGUES.final_kunal_shift
+        : who === 'ishan'
+          ? NIGHTMARE_DIALOGUES.final_ishan_shift
+          : who === 'shetal'
+            ? NIGHTMARE_DIALOGUES.final_shetal_shift
+            : NIGHTMARE_DIALOGUES.final_aria_shift;
+    this.startDialogue(seq);
+  }
+
+  private handleConfrontWaiting(): void {
+    if (!this.finalSceneRef?.allShrinesCleared()) {
+      const count = this.finalSceneRef?.getShrineCount() ?? 0;
+      this.audio.playGateSlam();
+      this.ui.showToast(`Complete all 7 Memory Challenges first (${count}/7)!`);
+      this.startDialogue(NIGHTMARE_DIALOGUES.final_confront_locked);
+      return;
+    }
+    this.audio.playBossIntro();
+    this.audio.playMirrorShatter();
+    this.finalTruthSolved = false;
+    this.currentObjectiveId = 'final_boss';
+    this.finalSceneRef.setBossFightMode(true);
+    this.finalBoss?.startCombat();
+    this.abilities.resetCooldowns();
+    this.player.stats.health = 100;
+    this.player.stats.stress = 15;
+    this.saveCheckpoint('Boss VII — The One Who Was Waiting');
+    this.startDialogue(NIGHTMARE_DIALOGUES.final_boss_intro);
+  }
+
+  private handleAlignTruthSeal(_idx: number): void {
+    if (!this.finalBoss || this.finalBoss.mode !== 'combat') return;
+    this.audio.playRitualChime();
+    const aligned = this.finalSceneRef?.getAlignedTruthSealCount() ?? 0;
+    this.damageFinalBoss(65, 2.8, 6.0, true, `TRUTH SEAL ALIGNED (${aligned}/3)!`);
+
+    if (aligned >= 3 && !this.finalTruthSolved) {
+      this.audio.playClockTick();
+      this.setMode('paused');
+      this.ui.openFinalTruthPuzzle();
+    }
+  }
+
+  private handleFinalTruthSolved(): void {
+    this.finalTruthSolved = true;
+    this.audio.playMirrorShatter();
+    this.audio.playBossDefeat();
+    this.finalBoss?.enterChoiceClimax();
+    this.ui.updateBossHud(this.finalBoss?.getHudState() ?? null);
+    this.startDialogue(NIGHTMARE_DIALOGUES.final_boss_phase4_choice, () => {
+      this.setMode('paused');
+      this.ui.openFinalChoiceModal();
+    });
+  }
+
+  private handleFinalChoice(choice: 'truth' | 'aria'): void {
+    this.audio.playRitualChime();
+    this.nightmareDefeated.add('the_one_waiting');
+    this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    this.ui.updateBossHud(null);
+    this.saveCheckpoint('Conquered All Seven Nightmares');
+
+    const seq = choice === 'truth' ? NIGHTMARE_DIALOGUES.final_choice_truth : NIGHTMARE_DIALOGUES.final_choice_aria;
+    this.startDialogue(
+      seq,
+      () => {
+        this.enterNightmareClinicEnding();
+      },
+      true
+    );
+  }
+
+  private enterNightmareClinicEnding(): void {
+    this.currentObjectiveId = 'final_clinic';
+    this.transitionTo('hospital', {
+      atmosphere: 'day',
+      showPlayer: false,
+      after: () => {
+        this.hospitalRef?.setCameraFocus('friends');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.startDialogue(
+          NIGHTMARE_DIALOGUES.final_clinic_wakeup,
+          () => {
+            this.hospitalRef?.setCameraFocus('id_card');
+            this.audio.playHorrorSting();
+            this.startDialogue(
+              NIGHTMARE_DIALOGUES.final_clinic_id_twist,
+              () => {
+                this.hospitalRef?.setCameraFocus('hod');
+                this.audio.playHorrorSting();
+                this.startDialogue(
+                  NIGHTMARE_DIALOGUES.final_clinic_hod_smile,
+                  () => {
+                    this.audio.playAttendanceStamp();
+                    this.ui.setAttendanceEnding(true);
+                    this.setMode('ending');
+                  },
+                  true
+                );
+              },
+              true
+            );
+          },
+          true
+        );
+      }
+    });
+  }
+
+  private damageFinalBoss(
+    baseDamage: number,
+    stunSec = 0,
+    exposeSec = 0,
+    bypassExposure = false,
+    customToast?: string
+  ): void {
+    if (!this.finalBoss || this.finalBoss.mode !== 'combat') return;
+    if (exposeSec > 0) this.finalBoss.expose(exposeSec);
+    if (stunSec > 0) this.finalBoss.stun(stunSec);
+
+    const res = this.finalBoss.takeDamage(baseDamage, bypassExposure, this.finalTruthSolved);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.shakeTimer = res.critical ? 0.28 : 0.14;
+      this.shakeIntensity = res.critical ? 0.18 : 0.09;
+      this.ui.showToast(
+        customToast
+          ? `${customToast} (-${res.dealt} HP)`
+          : `${res.critical ? 'MIRROR CRACKED ' : ''}-${res.dealt} HP to The One Who Was Waiting!`
+      );
+    }
+
+    if (res.readyForChoice) {
+      this.handleFinalTruthSolved();
+    }
   }
 
   private transitionTo(
@@ -527,29 +2221,66 @@ export class Game {
     this.completedIds = new Set(save.completedIds ?? []);
     this.bossesDefeated = new Set(Array.isArray(save.bossesDefeated) ? save.bossesDefeated : []);
     this.ui.setBossesDefeated(Array.from(this.bossesDefeated));
+    this.nightmareDefeated = new Set(Array.isArray(save.nightmareDefeated) ? save.nightmareDefeated : []);
+    this.ui.setNightmareDefeated(Array.from(this.nightmareDefeated));
+    this.secretsFound = new Set(Array.isArray(save.secretsFound) ? save.secretsFound : []);
+    if (save.upgrades) {
+      this.upgrades = { ...this.upgrades, ...save.upgrades };
+    }
     this.inventory = Array.isArray(save.inventory) ? [...save.inventory] : [];
     this.abilitiesUnlocked = Boolean(save.abilitiesUnlocked);
     this.abilities.unlockAll(this.abilitiesUnlocked);
+    this.abilities.applyUpgrades(this.upgrades);
+    this.player.setStaminaUpgraded(this.upgrades.staminaUpgraded);
     this.ui.setInventory(this.inventory);
 
-    const targetScene: SceneId =
-      save.sceneId === 'bedroom' ||
-      save.sceneId === 'bus_stop' ||
-      save.sceneId === 'campus' ||
-      save.sceneId === 'library' ||
-      save.sceneId === 'auditorium'
-        ? save.sceneId
-        : 'campus';
+    const validScenes: SceneId[] = [
+      'bedroom',
+      'bus_stop',
+      'campus',
+      'library',
+      'auditorium',
+      'dimension',
+      'hospital',
+      'nightmare_hub',
+      'exam_block',
+      'hostel_block',
+      'flooded_lab',
+      'theatre_workshop',
+      'infinite_library',
+      'admin_tower',
+      'final_nightmare'
+    ];
+    const targetScene: SceneId = validScenes.includes(save.sceneId) ? save.sceneId : 'campus';
 
-    this.currentObjectiveId = OBJECTIVES[save.objectiveId] ? save.objectiveId : 'campus_meet_friends';
+    this.currentObjectiveId =
+      NIGHTMARE_OBJECTIVES[save.objectiveId] || OBJECTIVES[save.objectiveId]
+        ? save.objectiveId
+        : 'campus_meet_friends';
     this.atmosphere = save.atmosphere ?? 'day';
     this.player.stats = {
       ...save.stats,
       health: Math.max(70, save.stats.health || 100)
     };
-    this.player.setFlashlight(this.atmosphere === 'horror' && targetScene === 'campus');
+    this.player.setFlashlight(
+      this.atmosphere === 'horror' &&
+        (targetScene === 'campus' ||
+          targetScene === 'exam_block' ||
+          targetScene === 'nightmare_hub' ||
+          targetScene === 'hostel_block' ||
+          targetScene === 'flooded_lab' ||
+          targetScene === 'theatre_workshop' ||
+          targetScene === 'infinite_library' ||
+          targetScene === 'admin_tower' ||
+          targetScene === 'final_nightmare')
+    );
     this.activeHideSpot = null;
     this.ui.setHidingOverlay(false);
+
+    if (targetScene === 'hospital') {
+      this.enterHospitalFinale();
+      return;
+    }
 
     this.transitionTo(targetScene, {
       atmosphere: this.atmosphere,
@@ -559,7 +2290,7 @@ export class Game {
           this.enterAuditoriumNextBoss();
         } else {
           this.setMode('playing');
-          this.ui.setObjective(OBJECTIVES[this.currentObjectiveId]);
+          this.ui.setObjective(this.getObjective(this.currentObjectiveId));
           this.ui.showToast(`Loaded: ${save.checkpointName || 'Saved Checkpoint'}`);
         }
       }
@@ -569,7 +2300,7 @@ export class Game {
   private resumeGame(): void {
     this.input.reset();
     this.setMode('playing');
-    this.ui.setObjective(OBJECTIVES[this.currentObjectiveId]);
+    this.ui.setObjective(this.getObjective(this.currentObjectiveId));
     this.ui.setAtmosphereVisual(this.atmosphere);
   }
 
@@ -596,7 +2327,7 @@ export class Game {
     this.ui.setMode(mode);
     if (mode === 'playing') {
       this.input.setPointerLockEnabled(true);
-      this.ui.setObjective(OBJECTIVES[this.currentObjectiveId]);
+      this.ui.setObjective(this.getObjective(this.currentObjectiveId));
       this.ui.setAtmosphereVisual(this.atmosphere);
     } else {
       this.input.setPointerLockEnabled(false);
@@ -612,29 +2343,57 @@ export class Game {
 
   private applyQualityPreset(): void {
     const preset = QUALITY_PRESETS[this.settings.quality];
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, preset.pixelRatioCap));
-    this.renderer.shadowMap.enabled = preset.shadows;
-    this.activeScene?.setShadowMapSize?.(preset.shadowMapSize, preset.shadows);
+    const basePr = Math.min(window.devicePixelRatio || 1, preset.pixelRatioCap);
+    this.renderer.setPixelRatio(Math.max(0.5, basePr * (this.settings.renderScale || 1.0)));
 
-    if (preset.usePostProcessing) {
-      if (!this.composer) {
-        this.composer = new EffectComposer(this.renderer);
-        this.composer.addPass(new RenderPass(this.scene, this.camera));
+    const shadowMapSizes: Record<GameSettings['shadowQuality'], number> = {
+      off: 512,
+      low: 512,
+      medium: 1024,
+      high: 2048,
+      ultra: 2048
+    };
+    const shadowsEnabled = this.settings.shadowQuality !== 'off';
+    const shadowSize = shadowMapSizes[this.settings.shadowQuality] ?? preset.shadowMapSize;
+    this.renderer.shadowMap.enabled = shadowsEnabled;
+    this.activeScene?.setShadowMapSize?.(shadowSize, shadowsEnabled);
+    this.player.setFlashlightShadows(
+      this.settings.shadowQuality === 'high' || this.settings.shadowQuality === 'ultra'
+    );
+
+    // View distance control
+    const targetFar = Math.max(75, Math.min(200, this.settings.viewDistance || 150));
+    if (this.camera.far !== targetFar) {
+      this.camera.far = targetFar;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Rebuild or update cinematic post-processing composer (Bloom + Filmic Horror Grading)
+    if (this.settings.postProcessing) {
+      this.composer?.dispose();
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+      if (this.settings.bloom) {
         this.bloomPass = new UnrealBloomPass(
           new THREE.Vector2(window.innerWidth, window.innerHeight),
-          preset.bloomStrength,
-          0.4,
-          0.86
+          this.settings.quality === 'ultra' ? 0.34 : 0.26,
+          0.42,
+          0.84
         );
         this.composer.addPass(this.bloomPass);
-      } else if (this.bloomPass) {
-        this.bloomPass.strength = preset.bloomStrength;
+      } else {
+        this.bloomPass = null;
       }
+
+      this.gradePass = createHorrorGradePass();
+      this.composer.addPass(this.gradePass);
       this.composer.setSize(window.innerWidth, window.innerHeight);
     } else if (this.composer) {
       this.composer.dispose();
       this.composer = null;
       this.bloomPass = null;
+      this.gradePass = null;
     }
   }
 
@@ -648,7 +2407,7 @@ export class Game {
 
   private saveCheckpoint(checkpointName: string): void {
     const ok = this.saveManager.save({
-      version: 4,
+      version: 5,
       timestamp: Date.now(),
       sceneId: this.currentSceneId === 'bus_ride' ? 'campus' : this.currentSceneId,
       player: {
@@ -664,6 +2423,9 @@ export class Game {
       inventory: [...this.inventory],
       abilitiesUnlocked: this.abilitiesUnlocked,
       bossesDefeated: Array.from(this.bossesDefeated),
+      nightmareDefeated: Array.from(this.nightmareDefeated),
+      upgrades: { ...this.upgrades },
+      secretsFound: Array.from(this.secretsFound),
       checkpointName
     });
     this.ui.setHasSave(ok || this.saveManager.hasSave());
@@ -677,6 +2439,7 @@ export class Game {
     this.campusRef?.setAtmosphere(mode);
     this.audio.setAtmosphere(mode);
     this.ui.setAtmosphereVisual(mode);
+    this.syncEnvironmentLighting();
     this.syncHorrorState();
     if (mode === 'horror' && withSting) {
       this.audio.playGateSlam();
@@ -730,22 +2493,126 @@ export class Game {
     if (!this.abilities.trigger(id, this.player.position)) return;
 
     const boss = this.activeBoss && !this.activeBoss.defeated ? this.activeBoss : null;
+    const examBoss =
+      this.lastStudentBoss && this.lastStudentBoss.mode === 'combat' ? this.lastStudentBoss : null;
+    const warden = this.wardenBoss && this.wardenBoss.mode === 'combat' ? this.wardenBoss : null;
+    const drowned = this.drownedBoss && this.drownedBoss.mode === 'combat' ? this.drownedBoss : null;
+    const puppet = this.puppetBoss && this.puppetBoss.mode === 'combat' ? this.puppetBoss : null;
+    const memEater =
+      this.memoryEaterBoss && this.memoryEaterBoss.mode === 'combat' ? this.memoryEaterBoss : null;
+    const headmaster =
+      this.headmasterBoss && this.headmasterBoss.mode === 'combat' ? this.headmasterBoss : null;
+    const finalEntity =
+      this.finalBoss && this.finalBoss.mode === 'combat' ? this.finalBoss : null;
     const bossDist = boss
       ? Math.hypot(boss.position.x - this.player.position.x, boss.position.z - this.player.position.z)
       : Infinity;
+    const examBossDist = examBoss
+      ? Math.hypot(examBoss.position.x - this.player.position.x, examBoss.position.z - this.player.position.z)
+      : Infinity;
+    const wardenDist = warden
+      ? Math.hypot(warden.position.x - this.player.position.x, warden.position.z - this.player.position.z)
+      : Infinity;
+    const drownedDist = drowned
+      ? Math.hypot(drowned.position.x - this.player.position.x, drowned.position.z - this.player.position.z)
+      : Infinity;
+    const puppetDist = puppet
+      ? Math.hypot(puppet.position.x - this.player.position.x, puppet.position.z - this.player.position.z)
+      : Infinity;
+    const memDist = memEater
+      ? Math.hypot(memEater.position.x - this.player.position.x, memEater.position.z - this.player.position.z)
+      : Infinity;
+    const headDist = headmaster
+      ? Math.hypot(headmaster.position.x - this.player.position.x, headmaster.position.z - this.player.position.z)
+      : Infinity;
+    const finalDist = finalEntity
+      ? Math.hypot(finalEntity.position.x - this.player.position.x, finalEntity.position.z - this.player.position.z)
+      : Infinity;
     const isWeak = boss?.def.weakness === id;
+    const echoBonus = this.upgrades.finalUpgrade ? 1.5 : this.abilities.isEchoUpgraded() ? 1.25 : 1.0;
+    const pulseBonus = this.upgrades.finalUpgrade ? 1.65 : this.upgrades.pulseBreakUpgraded ? 1.4 : 1.0;
+    const mindBonus = this.upgrades.finalUpgrade ? 1.75 : this.upgrades.mindflareMastered ? 1.45 : 1.0;
 
     if (id === 'echo_sense') {
       this.audio.playEchoSense();
-      if (boss) {
-        this.damageActiveBoss(isWeak ? 22 : 12, isWeak ? 2.0 : 0, 6.5, isWeak);
+      if (this.objectiveErased) {
+        this.objectiveErased = false;
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+      }
+      if (finalEntity) {
+        this.damageFinalBoss(Math.round(22 * echoBonus), 1.6, 8.0, true, 'REFLECTION EXPOSED!');
+        finalEntity.reactToPlayerAbility('echo_sense', this.player.position);
+      } else if (headmaster) {
+        this.damageHeadmaster(Math.round(20 * echoBonus), 1.6, 8.0, true, 'RECORDS EXPOSED — SHIELD BROKEN!');
+      } else if (memEater) {
+        this.damageMemoryEater(Math.round(18 * echoBonus), 1.6, 7.5, true, 'PIERCED MEMORY DISGUISE!');
+      } else if (puppet) {
+        this.damagePuppetBoss(Math.round(16 * echoBonus), 1.4, 7.0, true, 'TRUE PUPPET MASTER EXPOSED!');
+      } else if (drowned) {
+        this.damageDrownedBoss(Math.round(16 * echoBonus), 1.4, 7.0, true, 'TRUE PROFESSOR EXPOSED!');
+      } else if (warden) {
+        this.damageWarden(Math.round(16 * echoBonus), 1.4, 7.0, true, 'ECHO SENSE REVEALED THE WARDEN!');
+      } else if (examBoss) {
+        this.damageLastStudent(Math.round(18 * echoBonus), 1.8, 7.5, true, 'CALLED OUT RAGHAV SEN (ROLL 047)!');
+      } else if (boss) {
+        this.damageActiveBoss(Math.round((isWeak ? 22 : 12) * echoBonus), isWeak ? 2.0 : 0, 6.5, isWeak);
       } else {
-        this.ui.showToast('Echo Sense activated');
+        this.ui.showToast(
+          this.upgrades.finalUpgrade
+            ? 'Echo Sense III activated!'
+            : this.abilities.isEchoUpgraded()
+              ? 'Echo Sense II activated!'
+              : 'Echo Sense activated'
+        );
       }
     } else if (id === 'pulse_break') {
       this.audio.playPulseBreak();
-      if (boss && bossDist < 12.5) {
-        this.damageActiveBoss(30, 2.4, 0, isWeak);
+      if (finalEntity && finalDist < 19.0) {
+        const shattered = finalEntity.shatterEchoes();
+        this.damageFinalBoss(
+          Math.round(32 * pulseBonus),
+          2.2,
+          0,
+          shattered > 0,
+          shattered > 0 ? `SHATTERED ${shattered} FORGOTTEN BOSS ECHOES!` : undefined
+        );
+        finalEntity.reactToPlayerAbility('pulse_break', this.player.position);
+      } else if (headmaster) {
+        const brokeWalls = this.adminTowerRef?.shatterLockdowns() ?? false;
+        const shatteredFac = headmaster.shatterFaculty();
+        this.adminTowerRef?.blindCamerasAndStunFaculty(this.player.position, 14.0);
+        if (headDist < 17.0 || brokeWalls || shatteredFac > 0) {
+          this.damageHeadmaster(
+            Math.round(30 * pulseBonus),
+            2.4,
+            0,
+            brokeWalls || shatteredFac > 0,
+            brokeWalls
+              ? 'SHATTERED LOCKDOWN BARRIERS!'
+              : shatteredFac > 0
+                ? `DISPERSED ${shatteredFac} FACULTY ENFORCERS!`
+                : undefined
+          );
+        }
+      } else if (this.adminTowerRef && this.adminTowerRef.blindCamerasAndStunFaculty(this.player.position, 12.0) > 0) {
+        this.ui.showToast('Pulse Break blinded cameras & stunned Faculty!');
+      } else if (memEater && memDist < 15.5) {
+        this.damageMemoryEater(Math.round(30 * pulseBonus), 2.5, 0);
+      } else if (puppet && puppetDist < 15) {
+        const shattered = puppet.shatterFriendClones();
+        this.damagePuppetBoss(Math.round(30 * pulseBonus), 2.5, 0, shattered > 0);
+      } else if (this.theatreRef && this.theatreRef.stunPatrols(this.player.position, 10.5)) {
+        this.ui.showToast('Pulse Break stunned the Puppet Patrols!');
+      } else if (drowned && drownedDist < 14.5) {
+        this.damageDrownedBoss(Math.round(30 * pulseBonus), 2.5, 0);
+      } else if (this.floodedLabRef && this.floodedLabRef.disperseLurkers(this.player.position, 10.5)) {
+        this.ui.showToast('Pulse Break dispersed the Water Lurkers!');
+      } else if (warden && wardenDist < 12.5) {
+        this.damageWarden(Math.round(28 * pulseBonus), 2.4, 0);
+      } else if (examBoss && examBossDist < 13.5) {
+        this.damageLastStudent(Math.round(28 * pulseBonus), 2.2, 0);
+      } else if (boss && bossDist < 12.5) {
+        this.damageActiveBoss(Math.round(30 * pulseBonus), 2.4, 0, isWeak);
       } else if (this.gatekeeper.active) {
         const d = Math.hypot(
           this.gatekeeper.position.x - this.player.position.x,
@@ -758,8 +2625,60 @@ export class Game {
       }
     } else if (id === 'mindflare') {
       this.audio.playMindflare();
-      if (boss && bossDist < 20) {
-        this.damageActiveBoss(26, 2.8, isWeak ? 4.0 : 0, isWeak);
+      if (finalEntity && finalDist < 28) {
+        const shattered = finalEntity.shatterEchoes();
+        this.damageFinalBoss(
+          Math.round((shattered > 0 ? 44 : 30) * mindBonus),
+          2.6,
+          shattered > 0 ? 5.5 : 0,
+          shattered > 0,
+          shattered > 0 ? `ERASED ${shattered} FORGOTTEN BOSS ECHOES!` : undefined
+        );
+        finalEntity.reactToPlayerAbility('mindflare', this.player.position);
+      } else if (headmaster && headDist < 26) {
+        const shatteredDevs = headmaster.shatterFalseDevs();
+        this.damageHeadmaster(
+          Math.round((shatteredDevs > 0 ? 40 : 28) * mindBonus),
+          2.6,
+          shatteredDevs > 0 ? 5.5 : 0,
+          shatteredDevs > 0,
+          shatteredDevs > 0 ? `SHATTERED ${shatteredDevs} FALSE DEV CLONES!` : undefined
+        );
+      } else if (this.adminTowerRef && this.adminTowerRef.blindCamerasAndStunFaculty(this.player.position, 14.0) > 0) {
+        this.ui.showToast('Mindflare dazzled nearby Faculty & Cameras!');
+      } else if (memEater && memDist < 24) {
+        const shattered = memEater.shatterCopies();
+        this.damageMemoryEater(
+          Math.round((shattered > 0 ? 38 : 26) * mindBonus),
+          2.6,
+          shattered > 0 ? 5.0 : 0,
+          shattered > 0,
+          shattered > 0 ? `SHATTERED ${shattered} FALSE CHARACTER COPIES!` : undefined
+        );
+      } else if (puppet && puppetDist < 22) {
+        const shattered = puppet.shatterFriendClones();
+        this.damagePuppetBoss(
+          Math.round((shattered > 0 ? 38 : 26) * mindBonus),
+          2.8,
+          shattered > 0 ? 5.0 : 0,
+          shattered > 0,
+          shattered > 0 ? `SHATTERED ${shattered} FAKE FRIEND PUPPETS!` : undefined
+        );
+      } else if (drowned && drownedDist < 22) {
+        const shattered = drowned.shatterClones();
+        this.damageDrownedBoss(
+          Math.round((shattered > 0 ? 36 : 26) * mindBonus),
+          2.6,
+          shattered > 0 ? 4.5 : 0,
+          shattered > 0,
+          shattered > 0 ? `SHATTERED ${shattered} WATER CLONES!` : undefined
+        );
+      } else if (warden && wardenDist < 18.5) {
+        this.damageWarden(Math.round(25 * mindBonus), 2.6, 0);
+      } else if (examBoss && examBossDist < 20) {
+        this.damageLastStudent(Math.round(24 * mindBonus), 2.5, 0);
+      } else if (boss && bossDist < 20) {
+        this.damageActiveBoss(Math.round(26 * mindBonus), 2.8, isWeak ? 4.0 : 0, isWeak);
       } else if (this.gatekeeper.active) {
         const d = Math.hypot(
           this.gatekeeper.position.x - this.player.position.x,
@@ -772,16 +2691,28 @@ export class Game {
       }
     } else if (id === 'memory_resist') {
       this.audio.playMemoryResist();
-      this.player.stats.stress = Math.max(0, this.player.stats.stress - 40);
-      if (boss) {
-        this.player.stats.health = Math.min(100, this.player.stats.health + 16);
-        if (isWeak) {
+      this.player.stats.stress = Math.max(0, this.player.stats.stress - 45);
+      if (this.objectiveErased) {
+        this.objectiveErased = false;
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+      }
+      this.realityTiltTimer = 0;
+      const healAmt = this.upgrades.finalUpgrade ? 34 : this.upgrades.memoryResistAdvanced ? 26 : 16;
+      if (boss || examBoss || warden || drowned || puppet || memEater || headmaster || finalEntity) {
+        this.player.stats.health = Math.min(100, this.player.stats.health + healAmt);
+        if (boss && isWeak) {
           this.damageActiveBoss(20, 1.5, 5.5, true);
         } else {
-          this.ui.showToast('Memory Resist shield + heal (+16 HP)');
+          this.ui.showToast(`Memory Resist shield + heal (+${healAmt} HP)`);
         }
       } else {
-        this.ui.showToast('Memory Resist shield active (6s)');
+        this.ui.showToast(
+          this.upgrades.finalUpgrade
+            ? 'Memory Resist III active (11s)'
+            : this.upgrades.memoryResistAdvanced
+              ? 'Advanced Memory Resist active (9s)'
+              : 'Memory Resist shield active (6s)'
+        );
       }
     }
   }
@@ -1031,21 +2962,29 @@ export class Game {
 
   private handleActivatePondRitual(): void {
     this.audio.playRitualChime();
+    this.audio.playHorrorSting();
     this.completedIds.add('pond_ritual_done');
     this.addInventoryItem(ITEMS.pond_vessel);
-    this.currentObjectiveId = 'phase4_done';
+    this.currentObjectiveId = 'hub_speak_aria';
     this.syncHorrorState();
-    this.saveCheckpoint('Pond Ritual Complete');
-    this.startDialogue(DIALOGUES.pond_ritual_scene);
+    this.startDialogue(
+      NIGHTMARE_DIALOGUES.pond_ritual_collapse,
+      () => {
+        this.enterNightmareHub(true);
+      },
+      true
+    );
   }
 
   private handlePlayerHit(baseDmg = 34, toastMsg = 'You took damage!'): void {
     if (this.mode !== 'playing') return;
     this.audio.playDamageHit();
     this.ui.triggerDamageFlash();
+    this.damagePostPulse = 1.0;
     this.shakeTimer = 0.28;
     this.shakeIntensity = 0.2;
-    const dmg = Math.round(this.abilities.isResistActive() ? baseDmg * 0.48 : baseDmg);
+    const resistMult = this.upgrades.finalUpgrade ? 0.35 : this.upgrades.memoryResistAdvanced ? 0.4 : 0.48;
+    const dmg = Math.round(this.abilities.isResistActive() ? baseDmg * resistMult : baseDmg);
     this.player.stats.health = Math.max(0, this.player.stats.health - dmg);
     this.player.stats.stress = Math.min(100, this.player.stats.stress + (this.abilities.isResistActive() ? 6 : 22));
 
@@ -1134,7 +3073,57 @@ export class Game {
       'aria_truth',
       'mem_kunal',
       'mem_ishan',
-      'mem_shetal'
+      'mem_shetal',
+      'exam_tear_corrupted_sheet',
+      'exam_sheet_1',
+      'exam_sheet_2',
+      'exam_sheet_3',
+      'exam_master_clock',
+      'hostel_key_102',
+      'hostel_unlock_102',
+      'hostel_rescue_student',
+      'hostel_fuse_box',
+      'hostel_security_console',
+      'hostel_relay_0',
+      'hostel_relay_1',
+      'lab_pump_a',
+      'lab_pump_b',
+      'lab_circuit_puzzle',
+      'lab_drain_valve',
+      'lab_overload_switch',
+      'th_real_memory',
+      'th_string_0',
+      'th_string_1',
+      'th_string_2',
+      'th_stage_console',
+      'th_winch_0',
+      'th_winch_1',
+      'il_reconstruct_altar',
+      'il_gen_0',
+      'il_gen_1',
+      'il_gen_2',
+      'il_beacon_0',
+      'il_beacon_1',
+      'il_beacon_2',
+      'at_exec_terminal',
+      'at_doc_0',
+      'at_doc_1',
+      'at_doc_2',
+      'at_breaker_0',
+      'at_breaker_1',
+      'at_override_0',
+      'at_override_1',
+      'fn_confront_waiting',
+      'fn_truth_seal_0',
+      'fn_truth_seal_1',
+      'fn_truth_seal_2',
+      'fn_shrine_0',
+      'fn_shrine_1',
+      'fn_shrine_2',
+      'fn_shrine_3',
+      'fn_shrine_4',
+      'fn_shrine_5',
+      'fn_shrine_6'
     ]);
     let best: Interactable | null = null;
     let bestDist = Infinity;
@@ -1231,6 +3220,22 @@ export class Game {
 
     if (this.currentSceneId === 'hospital' && this.hospitalRef) {
       this.hospitalRef.update(dt, this.elapsed, undefined, () => this.audio.playHospitalBeep());
+    } else if (this.currentSceneId === 'infinite_library' && this.infLibRef) {
+      this.infLibRef.update(dt, this.elapsed, this.player.position, () => {
+        this.audio.playShelfShift();
+        this.ui.showToast('The towering bookshelves shift around you...');
+      });
+    } else if (this.currentSceneId === 'admin_tower' && this.adminTowerRef) {
+      this.adminTowerRef.update(dt, this.elapsed, this.player.position, {
+        onCameraSpot: () => {
+          this.audio.playCameraAlarm();
+          this.handlePlayerHit(16, 'EXPOSED BY SECURITY CAMERA! Blind it with [2] Pulse Break or dodge!');
+        },
+        onFacultyHit: () => {
+          this.audio.playEnemyAlert();
+          this.handlePlayerHit(20, 'Caught by patrolling Faculty! Stun with [2] Pulse Break II!');
+        }
+      });
     } else {
       this.activeScene?.update(dt, this.elapsed, this.player.position);
     }
@@ -1269,6 +3274,7 @@ export class Game {
         camera: this.camera,
         sensitivity: this.settings.sensitivity,
         invertY: this.settings.invertY,
+        cameraMotion: this.settings.cameraMotion,
         atmosphere: this.atmosphere,
         allowControl: this.mode === 'playing'
       });
@@ -1306,8 +3312,330 @@ export class Game {
       }
     }
 
-    // Active Auditorium Boss Battle & Memory Orbs
-    if (this.mode === 'playing' && this.currentSceneId === 'auditorium' && this.auditoriumRef) {
+    // Active Exam Block Boss I — The Last Student
+    if (this.mode === 'playing' && this.currentSceneId === 'exam_block' && this.examBlockRef && this.lastStudentBoss) {
+      if (this.examBlockRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 22);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 18);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +22 HP & cooldowns reset!');
+      }
+
+      this.lastStudentBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        playerHidden: Boolean(this.activeHideSpot),
+        playerCrouching: this.player.isCrouching,
+        collision: this.collision,
+        onPenScratch: (scale) => this.audio.playPenScratch(scale),
+        onPenStoppedAlert: (stopped) => {
+          if (stopped) {
+            this.audio.playEnemyAlert();
+            this.ui.showToast('The pen stopped scratching... HIDE UNDER A DESK [E]!');
+          } else {
+            this.ui.showToast('He went back to writing...');
+          }
+        },
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onWoodCrash: () => this.audio.playWoodCrash(),
+        onPaperStormSfx: () => this.audio.playPaperStorm(),
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.examBlockRef?.setLoopIllusion(true);
+          this.startDialogue(NIGHTMARE_DIALOGUES.exam_boss_phase2);
+        }
+      });
+
+      if (this.lastStudentBoss.mode === 'combat') {
+        this.examBlockRef.setCorruptedSheetExposed(this.lastStudentBoss.isExposed());
+        this.ui.updateBossHud(this.lastStudentBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'hostel_block' &&
+      this.hostelRef &&
+      this.wardenBoss
+    ) {
+      this.wardenBoss.setEchoHighlighted(this.abilities.isEchoActive());
+      if (this.hostelRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 22);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 18);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +22 HP & cooldowns reset!');
+      }
+
+      this.wardenBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        playerHidden: Boolean(this.activeHideSpot),
+        playerCrouching: this.player.isCrouching,
+        playerFlashlightOn: this.player.flashlightOn,
+        collision: this.collision,
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onIntercomFake: (msg, px, pz) => {
+          this.audio.playIntercomStatic();
+          this.hostelRef?.triggerFakeAlert(px, pz);
+          this.ui.showToast(msg);
+        },
+        onWhistle: () => this.audio.playWardenWhistle(),
+        onBlackoutToggle: (active) => {
+          this.audio.playPowerSwitch();
+          this.hostelRef?.setBlackout(active);
+        },
+        onLockdownToggle: (active) => {
+          this.audio.playGateSlam();
+          this.hostelRef?.setLockdownBarrier(active);
+        },
+        onPhaseTwo: () => {
+          this.audio.playWardenWhistle();
+          this.hostelRef?.setSiren(true);
+          this.startDialogue(NIGHTMARE_DIALOGUES.hostel_boss_phase2);
+        },
+        onSpawnRelays: () => {
+          this.hostelRef?.setRelaysActive(true);
+        }
+      });
+
+      if (this.wardenBoss.mode === 'combat') {
+        this.ui.updateBossHud(this.wardenBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'flooded_lab' &&
+      this.floodedLabRef &&
+      this.drownedBoss
+    ) {
+      if (this.floodedLabRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 22);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 18);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +22 HP & cooldowns reset!');
+      }
+
+      this.drownedBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        playerGrounded: this.player.isGrounded,
+        playerInWater: this.floodedLabRef.isPlayerInWater(this.player.position),
+        waterElectrified: this.floodedLabRef.isWaterElectrified(),
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onWaterSurgeSfx: () => this.audio.playWaterSurge(),
+        onElectricZapSfx: () => this.audio.playElectricZap(),
+        onFloodCommand: (level) => {
+          this.floodedLabRef?.setWaterTarget(level);
+          this.ui.showToast('Water level rising! Climb onto dry steel platforms!');
+        },
+        onElectrifyWater: (dur) => {
+          this.floodedLabRef?.triggerWaterElectrified(dur);
+          this.ui.showToast('WARNING: Lab water electrified! Get to dry platforms!');
+        },
+        onOpenDrainValve: () => {
+          this.floodedLabRef?.setDrainValveReady(true);
+        },
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.lab_boss_phase2);
+        }
+      });
+
+      if (this.drownedBoss.mode === 'combat') {
+        this.ui.updateBossHud(this.drownedBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'theatre_workshop' &&
+      this.theatreRef &&
+      this.puppetBoss
+    ) {
+      if (this.theatreRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 22);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 18);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +22 HP & cooldowns reset!');
+      }
+
+      this.puppetBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onStringSnapSfx: () => this.audio.playStringSnap(),
+        onClatterSfx: () => this.audio.playPuppetClatter(),
+        onSpawnWinches: () => this.theatreRef?.setWinchesActive(true),
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.theatre_boss_phase2);
+        }
+      });
+
+      if (this.puppetBoss.mode === 'combat') {
+        this.ui.updateBossHud(this.puppetBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'infinite_library' &&
+      this.infLibRef &&
+      this.memoryEaterBoss
+    ) {
+      const echoOn = this.abilities.isEchoActive();
+      this.infLibRef.setEchoSenseActive(echoOn);
+
+      if (this.infLibRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 22);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 18);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +22 HP & cooldowns reset!');
+      }
+
+      this.memoryEaterBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        echoActive: echoOn,
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onGlitchSfx: () => this.audio.playMemoryGlitch(),
+        onShiftShelves: () => {
+          this.audio.playShelfShift();
+          this.infLibRef?.toggleShelfLayout();
+          this.ui.showToast('The library walls rearrange!');
+        },
+        onEraseObjective: (erased) => {
+          if (erased && !this.abilities.isResistActive()) {
+            this.objectiveErased = true;
+            this.ui.setObjective(NIGHTMARE_OBJECTIVES.memlib_erased);
+            this.player.stats.stress = Math.min(100, this.player.stats.stress + 16);
+            this.ui.showToast('Objective erased! Cast [4] Memory Resist or [1] Echo Sense II!');
+          }
+        },
+        onSpawnBeacons: () => this.infLibRef?.setBeaconsActive(true),
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.memlib_boss_phase2);
+        }
+      });
+
+      if (this.memoryEaterBoss.mode === 'combat') {
+        this.ui.updateBossHud(this.memoryEaterBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'admin_tower' &&
+      this.adminTowerRef &&
+      this.headmasterBoss
+    ) {
+      if (this.adminTowerRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 24);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 20);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +24 HP & cooldowns reset!');
+      }
+
+      this.headmasterBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        echoActive: this.abilities.isEchoActive(),
+        resistActive: this.abilities.isResistActive(),
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onCameraAlarm: () => this.audio.playCameraAlarm(),
+        onLockdownTrigger: () => {
+          this.audio.playLaserLockdown();
+          this.adminTowerRef?.triggerLockdownZones(8.0);
+          this.ui.showToast('LOCKED COMBAT ZONE! Shatter laser walls with [2] Pulse Break II!');
+        },
+        onRealityDistortion: () => {
+          this.audio.playRealityWarp();
+          this.adminTowerRef?.triggerDistortionVisual(1.0);
+          this.realityTiltTimer = 2.6;
+          this.ui.showToast('REALITY DISTORTION! Cast [4] Memory Resist II or jump the wave!');
+        },
+        onSpawnOverrides: () => this.adminTowerRef?.setOverridesActive(true),
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.admin_boss_phase2);
+        },
+        onPhaseThree: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.admin_boss_phase3);
+        }
+      });
+
+      if (this.headmasterBoss.mode === 'combat') {
+        this.ui.updateBossHud(this.headmasterBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (
+      this.mode === 'playing' &&
+      this.currentSceneId === 'final_nightmare' &&
+      this.finalSceneRef &&
+      this.finalBoss
+    ) {
+      if (this.finalSceneRef.checkOrbPickup(this.player.position)) {
+        this.audio.playOrbCollect();
+        this.player.stats.health = Math.min(100, this.player.stats.health + 26);
+        this.player.stats.stress = Math.max(0, this.player.stats.stress - 22);
+        this.abilities.resetCooldowns();
+        this.ui.showToast('Memory Orb: +26 HP & cooldowns reset!');
+      }
+
+      this.voidFallCooldown = Math.max(0, this.voidFallCooldown - dt);
+      if (this.finalSceneRef.isPlayerInFracturedVoid(this.player.position) && this.voidFallCooldown <= 0) {
+        this.voidFallCooldown = 1.6;
+        this.audio.playMirrorShatter();
+        this.player.setState(0, 0, 0, Math.PI);
+        this.handlePlayerHit(20, 'Fell into the fractured void! Stay on the central cross-bridges!');
+      }
+
+      this.finalBoss.update({
+        dt,
+        elapsed: this.elapsed,
+        playerPos: this.player.position,
+        echoActive: this.abilities.isEchoActive(),
+        resistActive: this.abilities.isResistActive(),
+        truthPuzzleSolved: this.finalTruthSolved,
+        onPlayerHit: (dmg, msg) => this.handlePlayerHit(dmg, msg),
+        onMirrorSfx: () => this.audio.playMirrorShatter(),
+        onPhaseTwo: () => {
+          this.audio.playHorrorSting();
+          this.startDialogue(NIGHTMARE_DIALOGUES.final_boss_phase2);
+        },
+        onPhaseThree: () => {
+          this.audio.playMirrorShatter();
+          this.audio.playHorrorSting();
+          this.finalSceneRef?.triggerArenaFracture();
+          this.startDialogue(NIGHTMARE_DIALOGUES.final_boss_phase3);
+        },
+        onPhaseFourChoice: () => {
+          this.handleFinalTruthSolved();
+        }
+      });
+
+      if (this.finalBoss.mode === 'combat' || this.finalBoss.mode === 'choice') {
+        this.ui.updateBossHud(this.finalBoss.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
+    } else if (this.mode === 'playing' && this.currentSceneId === 'auditorium' && this.auditoriumRef) {
       if (this.auditoriumRef.checkOrbPickup(this.player.position)) {
         this.audio.playOrbCollect();
         this.player.stats.health = Math.min(100, this.player.stats.health + 22);
@@ -1350,6 +3678,13 @@ export class Game {
       this.camera.position.y += (Math.random() - 0.5) * amt;
     }
 
+    // Reality Distortion camera roll warp during Headmaster battle
+    if (this.realityTiltTimer > 0) {
+      this.realityTiltTimer = Math.max(0, this.realityTiltTimer - dt);
+      const roll = Math.sin(this.elapsed * 7.0) * 0.08 * (this.realityTiltTimer / 2.6);
+      this.camera.rotation.z += roll;
+    }
+
     // Global mute shortcut [M] works anytime
     if (this.input.wasPressed('KeyM')) {
       const muted = this.audio.toggleMute();
@@ -1357,6 +3692,22 @@ export class Game {
     }
 
     if (this.mode === 'playing') {
+      const showStealth =
+        this.gatekeeper.active ||
+        (this.currentSceneId === 'exam_block' &&
+          (this.lastStudentBoss?.mode === 'writing' || this.lastStudentBoss?.mode === 'scanning')) ||
+        (this.currentSceneId === 'hostel_block' && this.wardenBoss?.mode === 'patrol') ||
+        (this.currentSceneId === 'infinite_library' && this.memoryEaterBoss?.mode === 'stalking');
+      const det = this.activeHideSpot
+        ? 'hidden'
+        : this.currentSceneId === 'exam_block' && this.lastStudentBoss
+          ? this.lastStudentBoss.detection
+          : this.currentSceneId === 'hostel_block' && this.wardenBoss
+            ? this.wardenBoss.detection
+            : this.currentSceneId === 'infinite_library' && this.memoryEaterBoss
+              ? this.memoryEaterBoss.detection
+              : this.gatekeeper.detection;
+
       this.ui.updateHUD(
         this.player.stats,
         this.nearestInteract,
@@ -1364,10 +3715,42 @@ export class Game {
         this.player.isCrouching,
         this.player.isSprinting,
         this.player.flashlightOn,
-        this.activeHideSpot ? 'hidden' : this.gatekeeper.detection,
-        this.gatekeeper.active
+        det,
+        showStealth
       );
       this.ui.updateAbilities(this.abilities.getList(), this.abilities.isResistActive());
+    }
+
+    if (this.activeWetFloors.length > 0) {
+      const fPos = this.player.flashlight.position;
+      const fDir = this.player.flashlightTarget.position.clone().sub(fPos).normalize();
+      for (let i = 0; i < this.activeWetFloors.length; i++) {
+        updateWetFloorUniforms(this.activeWetFloors[i], this.elapsed, fPos, fDir, this.player.flashlightOn);
+      }
+    }
+
+    if (this.damagePostPulse > 0) {
+      this.damagePostPulse = Math.max(0, this.damagePostPulse - dt * 1.9);
+    }
+
+    if (this.gradePass) {
+      const u = this.gradePass.uniforms;
+      u.uTime.value = this.elapsed;
+      const horrorAmt =
+        this.currentSceneId === 'bedroom' ||
+        this.currentSceneId === 'bus_stop' ||
+        this.currentSceneId === 'bus_ride' ||
+        this.currentSceneId === 'hospital'
+          ? 0.0
+          : this.atmosphere === 'horror'
+            ? 1.0
+            : this.atmosphere === 'dusk'
+              ? 0.45
+              : 0.0;
+      u.uHorrorAmount.value = horrorAmt;
+      u.uStress.value = Math.min(1, this.player.stats.stress / 100);
+      u.uDamagePulse.value = this.damagePostPulse;
+      u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.015 : 0.032;
     }
 
     if (this.composer) {

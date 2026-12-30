@@ -37,10 +37,21 @@ function seededRandom(seed: number): () => number {
   };
 }
 
+export interface PbrDetailMaps {
+  plasterNormal: THREE.CanvasTexture;
+  plasterRoughness: THREE.CanvasTexture;
+  woodNormal: THREE.CanvasTexture;
+  tileNormal: THREE.CanvasTexture;
+  tileRoughness: THREE.CanvasTexture;
+  metalRoughness: THREE.CanvasTexture;
+  dispose: () => void;
+}
+
 export interface TextureLibrary {
   plasterCream: THREE.CanvasTexture;
   plasterOchre: THREE.CanvasTexture;
   terracotta: THREE.CanvasTexture;
+  dadoTeal: THREE.CanvasTexture;
   paving: THREE.CanvasTexture;
   corridorTile: THREE.CanvasTexture;
   grass: THREE.CanvasTexture;
@@ -48,11 +59,15 @@ export interface TextureLibrary {
   woodDark: THREE.CanvasTexture;
   bark: THREE.CanvasTexture;
   blackboard: THREE.CanvasTexture;
+  blackboardHorror: THREE.CanvasTexture;
   noticeBoard: THREE.CanvasTexture;
   collegeSign: THREE.CanvasTexture;
+  cseSign: THREE.CanvasTexture;
+  pillarPosters: THREE.CanvasTexture;
   canteenSign: THREE.CanvasTexture;
   roomSign: THREE.CanvasTexture;
   water: THREE.CanvasTexture;
+  pbr: PbrDetailMaps;
   dispose: () => void;
 }
 
@@ -69,6 +84,8 @@ export function createTextureLibrary(): TextureLibrary {
   const plasterOchre = track(makePlasterTexture('#cf9e67', '#b8834d', '#6e4c2b', 29, 2, 1));
   // Terracotta dado trim
   const terracotta = track(makePlasterTexture('#8f4632', '#7a3726', '#4d2015', 43, 2, 1));
+  // Classic Indian college muted institutional teal-green lower corridor dado (reference mid-left!)
+  const dadoTeal = track(makePlasterTexture('#29494c', '#1e383b', '#0f1c1e', 57, 2, 1));
   // Courtyard concrete pavers
   const paving = track(makePavingTexture(10, 10));
   // Indian college mosaic/terrazzo corridor tiles
@@ -83,18 +100,24 @@ export function createTextureLibrary(): TextureLibrary {
   const bark = track(makeBarkTexture());
   // Classroom blackboard with chalk formulas
   const blackboard = track(makeBlackboardTexture());
+  // Horror Night classroom blackboard ("ATTENDANCE... MARKED." — reference top-right!)
+  const blackboardHorror = track(makeHorrorBlackboardTexture());
   // Notice board with pinned flyers
   const noticeBoard = track(makeNoticeBoardTexture());
-  // Main college gate signage
+  // Main college gate signage ("PIT COLLEGE" — reference top-left!)
   const collegeSign = track(
     makeSignTexture(
-      'DAY SCHOLAR CAMPUS',
+      'PIT COLLEGE',
       'INSTITUTE OF ENGINEERING & TECHNOLOGY  •  EST. 1998',
-      '#1e2b38',
-      '#f1dfb6',
-      '#c59a57'
+      '#1a1c20',
+      '#ffe5a8',
+      '#c89548'
     )
   );
+  // Blue CSE corridor directional plaque (reference mid-left!)
+  const cseSign = track(makeCsePlaqueTexture());
+  // Weathered college gate pillar posters (reference top-left right pillar!)
+  const pillarPosters = track(makePillarPostersTexture());
   // Canteen signage
   const canteenSign = track(
     makeSignTexture('CAMPUS CANTEEN', 'CHAI  •  SAMOSA  •  TIFFIN', '#5c281c', '#fbe8c4', '#df9b45')
@@ -105,11 +128,14 @@ export function createTextureLibrary(): TextureLibrary {
   );
   // Pond water texture
   const water = track(makeWaterTexture());
+  // Physically-based Normal & Roughness maps (Sobel height-to-normal + weathering)
+  const pbr = createSharedPbrMaps();
 
   return {
     plasterCream,
     plasterOchre,
     terracotta,
+    dadoTeal,
     paving,
     corridorTile,
     grass,
@@ -117,13 +143,18 @@ export function createTextureLibrary(): TextureLibrary {
     woodDark,
     bark,
     blackboard,
+    blackboardHorror,
     noticeBoard,
     collegeSign,
+    cseSign,
+    pillarPosters,
     canteenSign,
     roomSign,
     water,
+    pbr,
     dispose: () => {
       for (const t of textures) t.dispose();
+      pbr.dispose();
     }
   };
 }
@@ -154,15 +185,32 @@ function makePlasterTexture(
     ctx.fill();
   }
 
-  // Monsoon vertical weathering streaks near bottom/top
-  for (let i = 0; i < 95; i++) {
+  // Monsoon vertical weathering streaks + hairline plaster cracks & peeling spots
+  for (let i = 0; i < 110; i++) {
     const x = rand() * 512;
-    const w = 2 + rand() * 8;
-    const h = 60 + rand() * 180;
+    const w = 2 + rand() * 9;
+    const h = 65 + rand() * 200;
     const fromTop = rand() > 0.45;
-    ctx.globalAlpha = 0.05 + rand() * 0.07;
+    ctx.globalAlpha = 0.06 + rand() * 0.09;
     ctx.fillStyle = grime;
     ctx.fillRect(x, fromTop ? 0 : 512 - h, w, h);
+  }
+
+  // Hairline structural wall cracks
+  ctx.strokeStyle = grime;
+  for (let c = 0; c < 10; c++) {
+    ctx.globalAlpha = 0.14 + rand() * 0.14;
+    ctx.lineWidth = 1 + rand() * 1.4;
+    let cx = rand() * 512;
+    let cy = rand() * 512;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    for (let seg = 0; seg < 6; seg++) {
+      cx += (rand() - 0.5) * 38;
+      cy += (rand() - 0.3) * 42;
+      ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
   }
 
   // Fine plaster grain
@@ -436,6 +484,85 @@ function makeSignTexture(
   return tex;
 }
 
+function makeHorrorBlackboardTexture(): THREE.CanvasTexture {
+  const { canvas, ctx } = createCanvas(1024, 512);
+  ctx.fillStyle = '#151b18';
+  ctx.fillRect(0, 0, 1024, 512);
+
+  // Dusty chalk smudges
+  const rand = seededRandom(666);
+  for (let i = 0; i < 65; i++) {
+    ctx.fillStyle = 'rgba(220,232,226,0.03)';
+    ctx.beginPath();
+    ctx.arc(rand() * 1024, rand() * 512, 30 + rand() * 90, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(235,242,238,0.88)';
+  ctx.font = 'bold 74px Georgia, serif';
+  ctx.fillText('ATTENDANCE...', 512, 224);
+  ctx.font = 'bold 82px Georgia, serif';
+  ctx.fillText('MARKED.', 512, 336);
+
+  ctx.fillStyle = 'rgba(205,72,72,0.55)';
+  ctx.font = '24px monospace';
+  ctx.fillText('ROLL NO. 047 — PRESENT', 512, 430);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function makeCsePlaqueTexture(): THREE.CanvasTexture {
+  const { canvas, ctx } = createCanvas(256, 160);
+  ctx.fillStyle = '#152538';
+  ctx.fillRect(0, 0, 256, 160);
+  ctx.strokeStyle = '#9db4c8';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(8, 8, 240, 144);
+  ctx.fillStyle = '#e8f0f6';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 64px sans-serif';
+  ctx.fillText('CSE', 128, 88);
+  ctx.font = 'bold 42px sans-serif';
+  ctx.fillText('← →', 128, 134);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makePillarPostersTexture(): THREE.CanvasTexture {
+  const { canvas, ctx } = createCanvas(256, 512);
+  ctx.fillStyle = '#3a342c';
+  ctx.fillRect(0, 0, 256, 512);
+  const posters = [
+    { y: 28, h: 195, bg: '#d9c6a4', accent: '#9e2626', title: 'TECH FEST', sub: 'REGISTER NOW' },
+    { y: 248, h: 215, bg: '#cfd6dc', accent: '#1e344d', title: 'MISSING', sub: 'ROLL NO. 047' }
+  ];
+  posters.forEach((p) => {
+    ctx.fillStyle = p.bg;
+    ctx.fillRect(24, p.y, 208, p.h);
+    ctx.fillStyle = p.accent;
+    ctx.fillRect(24, p.y, 208, 44);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 26px sans-serif';
+    ctx.fillText(p.title, 128, p.y + 32);
+    ctx.fillStyle = '#242220';
+    ctx.font = 'bold 20px monospace';
+    ctx.fillText(p.sub, 128, p.y + 92);
+    ctx.fillStyle = 'rgba(30,28,26,0.45)';
+    for (let ly = 118; ly < p.h - 20; ly += 16) {
+      ctx.fillRect(42, p.y + ly, 172, 6);
+    }
+  });
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function makeWaterTexture(): THREE.CanvasTexture {
   const { canvas, ctx } = createCanvas(256, 256);
   const rand = seededRandom(404);
@@ -453,4 +580,163 @@ function makeWaterTexture(): THREE.CanvasTexture {
     ctx.stroke();
   }
   return configureRepeat(new THREE.CanvasTexture(canvas), 2, 2);
+}
+
+/**
+ * Generates Sobel normal maps and weathered roughness maps on-the-fly for AAA PBR lighting.
+ */
+export function createSharedPbrMaps(): PbrDetailMaps {
+  const plasterH = buildHeightCanvas(256, 303, 'plaster');
+  const tileH = buildHeightCanvas(256, 409, 'tile');
+  const woodH = buildHeightCanvas(256, 521, 'wood');
+  const metalR = buildRoughnessCanvas(256, 617, 75, 165);
+
+  const plasterNormal = configureRepeat(heightToNormalTexture(plasterH, 2.2), 3, 3, false);
+  const plasterRoughness = configureRepeat(heightToRoughnessTexture(plasterH, 165, 245), 3, 3, false);
+  const tileNormal = configureRepeat(heightToNormalTexture(tileH, 2.6), 4, 4, false);
+  const tileRoughness = configureRepeat(heightToRoughnessTexture(tileH, 85, 195), 4, 4, false);
+  const woodNormal = configureRepeat(heightToNormalTexture(woodH, 2.0), 2, 2, false);
+  const metalRoughness = configureRepeat(new THREE.CanvasTexture(metalR), 2, 2, false);
+
+  return {
+    plasterNormal,
+    plasterRoughness,
+    woodNormal,
+    tileNormal,
+    tileRoughness,
+    metalRoughness,
+    dispose: () => {
+      plasterNormal.dispose();
+      plasterRoughness.dispose();
+      woodNormal.dispose();
+      tileNormal.dispose();
+      tileRoughness.dispose();
+      metalRoughness.dispose();
+    }
+  };
+}
+
+function buildHeightCanvas(size: number, seed: number, kind: 'plaster' | 'tile' | 'wood'): HTMLCanvasElement {
+  const { canvas, ctx } = createCanvas(size, size);
+  const rand = seededRandom(seed);
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, size, size);
+
+  if (kind === 'plaster') {
+    for (let i = 0; i < 600; i++) {
+      const v = Math.floor(96 + rand() * 72);
+      ctx.fillStyle = `rgba(${v},${v},${v},0.22)`;
+      ctx.beginPath();
+      ctx.arc(rand() * size, rand() * size, 3 + rand() * 16, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(28,28,28,0.65)';
+    for (let c = 0; c < 7; c++) {
+      ctx.lineWidth = 1.2;
+      let x = rand() * size;
+      let y = rand() * size;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let s = 0; s < 5; s++) {
+        x += (rand() - 0.5) * 36;
+        y += (rand() - 0.4) * 38;
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  } else if (kind === 'tile') {
+    const step = size / 4;
+    for (let y = 0; y < size; y += step) {
+      for (let x = 0; x < size; x += step) {
+        const v = Math.floor(148 + (rand() - 0.5) * 28);
+        ctx.fillStyle = `rgb(${v},${v},${v})`;
+        ctx.fillRect(x + 2, y + 2, step - 4, step - 4);
+      }
+    }
+    ctx.strokeStyle = '#303030';
+    ctx.lineWidth = 3;
+    for (let i = 0; i <= size; i += step) {
+      ctx.beginPath();
+      ctx.moveTo(i, 0);
+      ctx.lineTo(i, size);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, i);
+      ctx.lineTo(size, i);
+      ctx.stroke();
+    }
+  } else {
+    for (let y = 0; y < size; y += 2) {
+      const v = Math.floor(110 + Math.sin(y * 0.25) * 24 + (rand() - 0.5) * 22);
+      ctx.fillStyle = `rgb(${v},${v},${v})`;
+      ctx.fillRect(0, y, size, 2);
+    }
+  }
+  return canvas;
+}
+
+function buildRoughnessCanvas(size: number, seed: number, minV: number, maxV: number): HTMLCanvasElement {
+  const { canvas, ctx } = createCanvas(size, size);
+  const rand = seededRandom(seed);
+  ctx.fillStyle = `rgb(${Math.round((minV + maxV) * 0.5)},${Math.round((minV + maxV) * 0.5)},${Math.round((minV + maxV) * 0.5)})`;
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 420; i++) {
+    const v = Math.floor(minV + rand() * (maxV - minV));
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.fillRect(rand() * size, rand() * size, 4 + rand() * 28, 2 + rand() * 8);
+  }
+  return canvas;
+}
+
+function heightToNormalTexture(heightCanvas: HTMLCanvasElement, strength: number): THREE.CanvasTexture {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const src = heightCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const { canvas, ctx } = createCanvas(w, h);
+  const out = ctx.createImageData(w, h);
+  const dst = out.data;
+
+  const sample = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return src[(wy * w + wx) * 4] / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (sample(x + 1, y) - sample(x - 1, y)) * strength;
+      const dy = (sample(x, y + 1) - sample(x, y - 1)) * strength;
+      const len = Math.hypot(-dx, -dy, 1.0);
+      const idx = (y * w + x) * 4;
+      dst[idx] = Math.round(((-dx / len) * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round(((-dy / len) * 0.5 + 0.5) * 255);
+      dst[idx + 2] = Math.round(((1.0 / len) * 0.5 + 0.5) * 255);
+      dst[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return new THREE.CanvasTexture(canvas);
+}
+
+function heightToRoughnessTexture(
+  heightCanvas: HTMLCanvasElement,
+  minV: number,
+  maxV: number
+): THREE.CanvasTexture {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const src = heightCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const { canvas, ctx } = createCanvas(w, h);
+  const out = ctx.createImageData(w, h);
+  const dst = out.data;
+  for (let i = 0; i < w * h; i++) {
+    const t = 1 - src[i * 4] / 255; // darker crevices = rougher
+    const v = Math.round(minV + t * (maxV - minV));
+    dst[i * 4] = v;
+    dst[i * 4 + 1] = v;
+    dst[i * 4 + 2] = v;
+    dst[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  return new THREE.CanvasTexture(canvas);
 }

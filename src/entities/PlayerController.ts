@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import type { CollisionWorld } from '../core/CollisionWorld';
-import type { InputManager } from '../core/InputManager';
 import type { AudioManager } from '../core/AudioManager';
+import type { CollisionWorld } from '../core/CollisionWorld';
+import { createContactShadowDisc, createVolumetricCone } from '../core/GraphicsPipeline';
+import type { InputManager } from '../core/InputManager';
 import type { AtmosphereMode, PlayerStats, SurfaceType } from '../types';
 
 export interface PlayerUpdateContext {
@@ -13,6 +14,7 @@ export interface PlayerUpdateContext {
   camera: THREE.PerspectiveCamera;
   sensitivity: number;
   invertY: boolean;
+  cameraMotion?: boolean;
   atmosphere: AtmosphereMode;
   allowControl: boolean;
 }
@@ -33,8 +35,8 @@ export class PlayerController {
 
   public position = new THREE.Vector3(0, 0, 14);
   public velocityY = 0;
-  public facingYaw = Math.PI; // Facing -Z (toward the college main building)
-  public camYaw = 0; // Camera behind player looking toward -Z
+  public facingYaw = Math.PI;
+  public camYaw = 0;
   public camPitch = 0.24;
   public isGrounded = true;
   public isCrouching = false;
@@ -46,13 +48,24 @@ export class PlayerController {
   private torsoGroup!: THREE.Group;
   private leftArm!: THREE.Group;
   private rightArm!: THREE.Group;
+  private leftForearm!: THREE.Group;
+  private rightForearm!: THREE.Group;
   private leftLeg!: THREE.Group;
   private rightLeg!: THREE.Group;
+  private leftShin!: THREE.Group;
+  private rightShin!: THREE.Group;
+  private flashlightBeam!: THREE.Mesh;
+  private flashlightTorch!: THREE.Mesh;
+  private contactShadow!: THREE.Mesh;
+
   private walkCycle = 0;
   private stepTimer = 0;
   private crouchLerp = 0;
+  private turnVelocity = 0;
+  private staminaUpgraded = false;
   private cameraCurrentPos = new THREE.Vector3(0, 3.2, 19);
   private cameraCurrentLook = new THREE.Vector3(0, 1.4, 13);
+  private flashAimPos = new THREE.Vector3(0, 1.2, 5);
   private readonly radius = 0.34;
 
   constructor(scene: THREE.Scene) {
@@ -62,12 +75,24 @@ export class PlayerController {
     this.bodyPivot.rotation.y = this.facingYaw;
     scene.add(this.root);
 
-    // Player flashlight (especially atmospheric during horror/night)
-    this.flashlight = new THREE.SpotLight(0xffe9c2, 0, 26, Math.PI * 0.22, 0.45, 1.4);
-    this.flashlight.castShadow = false;
+    // Realistic shadow-casting tungsten LED flashlight + soft volumetric dust beam cone
+    this.flashlight = new THREE.SpotLight(0xfff0d4, 0, 32, Math.PI * 0.24, 0.52, 1.35);
+    this.flashlight.castShadow = true;
+    this.flashlight.shadow.mapSize.set(1024, 1024);
+    this.flashlight.shadow.camera.near = 0.4;
+    this.flashlight.shadow.camera.far = 30;
+    this.flashlight.shadow.bias = -0.0005;
     scene.add(this.flashlight);
     scene.add(this.flashlightTarget);
     this.flashlight.target = this.flashlightTarget;
+
+    this.flashlightBeam = createVolumetricCone(0xffe9c2, 1.9, 8.2, 0.055);
+    this.flashlightBeam.visible = false;
+    scene.add(this.flashlightBeam);
+  }
+
+  public setFlashlightShadows(enabled: boolean): void {
+    this.flashlight.castShadow = enabled;
   }
 
   public setState(x: number, y: number, z: number, yaw: number): void {
@@ -86,9 +111,17 @@ export class PlayerController {
     this.cameraCurrentLook.copy(desired.look);
   }
 
+  public setStaminaUpgraded(upgraded: boolean): void {
+    this.staminaUpgraded = upgraded;
+    this.stats.maxStamina = upgraded ? 160 : 100;
+    this.stats.stamina = Math.min(this.stats.maxStamina, Math.max(this.stats.stamina, upgraded ? 160 : 100));
+  }
+
   public setFlashlight(on: boolean): void {
     this.flashlightOn = on;
-    this.flashlight.intensity = on ? 6.5 : 0;
+    this.flashlight.intensity = on ? 14.0 : 0;
+    if (this.flashlightBeam) this.flashlightBeam.visible = on;
+    if (this.flashlightTorch) this.flashlightTorch.visible = on;
   }
 
   public toggleFlashlight(audio: AudioManager): void {
@@ -97,7 +130,19 @@ export class PlayerController {
   }
 
   public update(ctx: PlayerUpdateContext): void {
-    const { dt, elapsed, input, collision, audio, camera, sensitivity, invertY, atmosphere, allowControl } = ctx;
+    const {
+      dt,
+      elapsed,
+      input,
+      collision,
+      audio,
+      camera,
+      sensitivity,
+      invertY,
+      cameraMotion = true,
+      atmosphere,
+      allowControl
+    } = ctx;
 
     // 1. Camera orbit from mouse
     if (allowControl) {
@@ -106,31 +151,35 @@ export class PlayerController {
       this.camYaw -= dx * sens;
       this.camPitch += (invertY ? -dy : dy) * sens;
       this.camPitch = THREE.MathUtils.clamp(this.camPitch, -0.32, 1.05);
+      this.turnVelocity = THREE.MathUtils.lerp(this.turnVelocity, THREE.MathUtils.clamp(dx * 0.004, -0.06, 0.06), Math.min(1, dt * 8));
 
       if (input.wasPressed('KeyF')) {
         this.toggleFlashlight(audio);
       }
     } else {
       input.consumeMouseDelta();
+      this.turnVelocity = THREE.MathUtils.lerp(this.turnVelocity, 0, Math.min(1, dt * 8));
     }
 
     // 2. Movement & stances
     const moveAxis = allowControl ? input.getMoveAxis() : { x: 0, y: 0 };
     const isMoving = Math.hypot(moveAxis.x, moveAxis.y) > 0.05;
+    const isInjured = this.stats.health < 35;
 
     this.isCrouching = allowControl && (input.isDown('KeyC') || input.isDown('ControlLeft'));
     const wantsSprint = allowControl && input.isDown('ShiftLeft') && !this.isCrouching && isMoving;
 
     if (wantsSprint && this.stats.stamina > 2) {
       this.isSprinting = true;
-      this.stats.stamina = Math.max(0, this.stats.stamina - 22 * dt);
+      const drain = this.staminaUpgraded ? 14 : 22;
+      this.stats.stamina = Math.max(0, this.stats.stamina - drain * dt);
     } else {
       this.isSprinting = false;
-      const regen = isMoving ? 10 : 18;
+      const regenBase = isMoving ? 10 : 18;
+      const regen = this.staminaUpgraded ? regenBase * 1.5 : regenBase;
       this.stats.stamina = Math.min(this.stats.maxStamina, this.stats.stamina + regen * dt);
     }
 
-    // Stress shifts naturally with atmosphere
     const targetStress = atmosphere === 'horror' ? 68 : atmosphere === 'dusk' ? 32 : 10;
     const stressRate = atmosphere === 'horror' ? 3.5 : 4.5;
     this.stats.stress = THREE.MathUtils.lerp(
@@ -139,10 +188,9 @@ export class PlayerController {
       Math.min(1, dt * (stressRate * 0.08))
     );
 
-    const speed = this.isCrouching ? 2.25 : this.isSprinting ? 6.5 : 3.9;
+    const speed = this.isCrouching ? 2.25 : this.isSprinting ? (this.staminaUpgraded ? 7.45 : 6.5) : 3.9;
     const charHeight = this.isCrouching ? 1.25 : 1.78;
 
-    // Camera-relative movement vectors
     const forward = new THREE.Vector3(-Math.sin(this.camYaw), 0, -Math.cos(this.camYaw));
     const right = new THREE.Vector3(Math.cos(this.camYaw), 0, -Math.sin(this.camYaw));
     const moveDir = new THREE.Vector3()
@@ -187,44 +235,70 @@ export class PlayerController {
       this.isGrounded = false;
     }
 
-    // Clamp to outer campus/world boundary failsafe (inner walls handled by CollisionWorld)
     this.position.x = THREE.MathUtils.clamp(this.position.x, -34, 34);
     this.position.z = THREE.MathUtils.clamp(this.position.z, -28, 30);
 
     // 4. Sync transforms & animate Dev
     this.root.position.copy(this.position);
     this.bodyPivot.rotation.y = this.facingYaw;
-    this.animateCharacter(dt, elapsed, isMoving, audio);
+    if (this.contactShadow) {
+      this.contactShadow.position.y = Math.max(0.015, ground.y - this.position.y + 0.015);
+      const lift = Math.max(0, this.position.y - ground.y);
+      const sc = Math.max(0.45, 1.0 - lift * 0.25);
+      this.contactShadow.scale.set(sc, sc, 1);
+    }
+    this.animateCharacter(dt, elapsed, isMoving, isInjured, atmosphere, audio);
 
-    // 5. Flashlight follow
-    const flashOrigin = new THREE.Vector3(0, 1.32 - this.crouchLerp * 0.35, 0.25);
+    // 5. Realistic handheld flashlight with subtle breathing sway + volumetric beam alignment
+    const swayX = Math.sin(elapsed * (isMoving ? 6.5 : 1.8)) * (isMoving ? 0.04 : 0.012);
+    const swayY = Math.cos(elapsed * (isMoving ? 13.0 : 2.3)) * (isMoving ? 0.03 : 0.012);
+    const flashOrigin = new THREE.Vector3(0.22, 1.24 - this.crouchLerp * 0.34, 0.32);
     this.root.localToWorld(flashOrigin);
     this.flashlight.position.copy(flashOrigin);
+
     const lookDir = new THREE.Vector3(
-      -Math.sin(this.camYaw) * Math.cos(this.camPitch),
-      -Math.sin(this.camPitch) * 0.65 - 0.08,
+      -Math.sin(this.camYaw) * Math.cos(this.camPitch) + swayX * 0.25,
+      -Math.sin(this.camPitch) * 0.68 - 0.06 + swayY * 0.25,
       -Math.cos(this.camYaw) * Math.cos(this.camPitch)
-    );
-    this.flashlightTarget.position.copy(flashOrigin).addScaledVector(lookDir, 10);
+    ).normalize();
 
-    // 6. Smooth third-person camera with collision pullback
+    const desiredTarget = flashOrigin.clone().addScaledVector(lookDir, 12);
+    this.flashAimPos.lerp(desiredTarget, Math.min(1, dt * 16));
+    this.flashlightTarget.position.copy(this.flashAimPos);
+
+    if (this.flashlightBeam && this.flashlightOn) {
+      const aimDir = this.flashAimPos.clone().sub(flashOrigin).normalize();
+      this.flashlightBeam.position.copy(flashOrigin).addScaledVector(aimDir, 4.1);
+      this.flashlightBeam.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), aimDir);
+    }
+
+    // 6. Smooth cinematic third-person camera with head-bob, turn banking & collision pullback
     const desired = this.computeDesiredCamera();
-    const safePos = collision.clipCameraRay(desired.look, desired.pos, 0.3);
-    const smooth = Math.min(1, dt * 10);
+    const safePos = collision.clipCameraRay(desired.look, desired.pos, 0.32);
+    const smooth = Math.min(1, dt * 10.5);
     this.cameraCurrentPos.lerp(safePos, smooth);
-    this.cameraCurrentLook.lerp(desired.look, Math.min(1, dt * 13));
+    this.cameraCurrentLook.lerp(desired.look, Math.min(1, dt * 13.5));
 
-    // Subtle horror stress micro-tremor
-    const stressShake = atmosphere === 'horror' ? 0.012 : 0;
+    let bobY = 0;
+    let bobX = 0;
+    if (cameraMotion && isMoving && this.isGrounded) {
+      const amp = this.isSprinting ? 0.048 : this.isCrouching ? 0.014 : 0.025;
+      bobY = Math.abs(Math.cos(this.walkCycle)) * amp;
+      bobX = Math.sin(this.walkCycle) * amp * 0.45;
+    }
+    const stressShake = cameraMotion && atmosphere === 'horror' ? 0.008 + (this.stats.stress / 100) * 0.007 : 0;
+
     camera.position.set(
-      this.cameraCurrentPos.x + (stressShake ? Math.sin(elapsed * 19.3) * stressShake : 0),
-      this.cameraCurrentPos.y + (stressShake ? Math.cos(elapsed * 23.1) * stressShake : 0),
+      this.cameraCurrentPos.x + bobX + (stressShake ? Math.sin(elapsed * 19.3) * stressShake : 0),
+      this.cameraCurrentPos.y + bobY + (stressShake ? Math.cos(elapsed * 23.1) * stressShake : 0),
       this.cameraCurrentPos.z
     );
     camera.lookAt(this.cameraCurrentLook);
+    if (cameraMotion) {
+      camera.rotation.z += this.turnVelocity * 0.35 + (isInjured ? Math.sin(elapsed * 3.2) * 0.018 : 0);
+    }
 
-    // Subtle dynamic FOV punch when sprinting
-    const targetFov = this.isSprinting && isMoving ? 62 : this.isCrouching ? 54 : 58;
+    const targetFov = this.isSprinting && isMoving ? 59 : this.isCrouching ? 50 : 54;
     if (Math.abs(camera.fov - targetFov) > 0.05) {
       camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1, dt * 6));
       camera.updateProjectionMatrix();
@@ -232,11 +306,10 @@ export class PlayerController {
   }
 
   private computeDesiredCamera(): { pos: THREE.Vector3; look: THREE.Vector3 } {
-    const dist = this.isCrouching ? 3.1 : 3.9;
-    const pivotHeight = 1.56 - this.crouchLerp * 0.38;
-    // Slight over-the-right-shoulder offset for cinematic indie horror framing
-    const shoulderOffsetX = Math.cos(this.camYaw) * 0.34;
-    const shoulderOffsetZ = -Math.sin(this.camYaw) * 0.34;
+    const dist = this.isCrouching ? 2.75 : 3.35;
+    const pivotHeight = 1.54 - this.crouchLerp * 0.36;
+    const shoulderOffsetX = Math.cos(this.camYaw) * 0.42;
+    const shoulderOffsetZ = -Math.sin(this.camYaw) * 0.42;
 
     const look = new THREE.Vector3(
       this.position.x + shoulderOffsetX,
@@ -255,24 +328,44 @@ export class PlayerController {
     return { pos, look };
   }
 
-  private animateCharacter(dt: number, elapsed: number, isMoving: boolean, audio: AudioManager): void {
+  private animateCharacter(
+    dt: number,
+    elapsed: number,
+    isMoving: boolean,
+    isInjured: boolean,
+    atmosphere: AtmosphereMode,
+    audio: AudioManager
+  ): void {
     this.crouchLerp = THREE.MathUtils.lerp(this.crouchLerp, this.isCrouching ? 1 : 0, Math.min(1, dt * 10));
 
     if (isMoving && this.isGrounded) {
-      const cycleSpeed = this.isCrouching ? 5.6 : this.isSprinting ? 12.2 : 8.2;
+      const cycleSpeed = this.isCrouching ? 5.6 : this.isSprinting ? 12.2 : isInjured ? 6.4 : 8.2;
       this.walkCycle += dt * cycleSpeed;
-      const swing = this.isCrouching ? 0.34 : this.isSprinting ? 0.82 : 0.54;
+      const swing = this.isCrouching ? 0.34 : this.isSprinting ? 0.85 : isInjured ? 0.42 : 0.56;
 
-      this.leftLeg.rotation.x = Math.sin(this.walkCycle) * swing;
-      this.rightLeg.rotation.x = -Math.sin(this.walkCycle) * swing;
-      this.leftArm.rotation.x = -Math.sin(this.walkCycle) * swing * 0.72;
-      this.rightArm.rotation.x = Math.sin(this.walkCycle) * swing * 0.72;
+      const s = Math.sin(this.walkCycle);
+      this.leftLeg.rotation.x = s * swing;
+      this.rightLeg.rotation.x = -s * swing;
+      // Realistic knee flexion on back-swing
+      this.leftShin.rotation.x = Math.max(0, -s * swing * 0.85) + this.crouchLerp * 0.4;
+      this.rightShin.rotation.x = Math.max(0, s * swing * 0.85) + this.crouchLerp * 0.4;
 
-      const bob = Math.abs(Math.cos(this.walkCycle)) * (this.isSprinting ? 0.065 : 0.036);
-      this.torsoGroup.position.y = 0.88 - this.crouchLerp * 0.24 + bob;
-      this.torsoGroup.rotation.x = this.isCrouching ? 0.32 : this.isSprinting ? 0.16 : 0.04;
+      this.leftArm.rotation.x = -s * swing * 0.7;
+      this.leftForearm.rotation.x = -0.25 - Math.max(0, s * 0.45);
+      if (this.flashlightOn) {
+        this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, -0.78 + s * 0.08, dt * 10);
+        this.rightForearm.rotation.x = -0.35;
+      } else {
+        this.rightArm.rotation.x = s * swing * 0.7;
+        this.rightForearm.rotation.x = -0.25 - Math.max(0, -s * 0.45);
+      }
 
-      // Synchronized footstep sounds
+      const bob = Math.abs(Math.cos(this.walkCycle)) * (this.isSprinting ? 0.068 : 0.036);
+      this.torsoGroup.position.y = 0.9 - this.crouchLerp * 0.24 + bob;
+      this.torsoGroup.rotation.x = this.isCrouching ? 0.32 : this.isSprinting ? 0.18 : isInjured ? 0.14 : 0.04;
+      this.torsoGroup.rotation.y = s * (this.isSprinting ? 0.12 : 0.06);
+      this.torsoGroup.rotation.z = isInjured ? 0.09 + Math.sin(this.walkCycle) * 0.05 : Math.cos(this.walkCycle) * 0.025;
+
       const stepInterval = this.isCrouching ? 0.56 : this.isSprinting ? 0.28 : 0.41;
       this.stepTimer += dt;
       if (this.stepTimer >= stepInterval) {
@@ -282,186 +375,303 @@ export class PlayerController {
     } else if (!this.isGrounded) {
       this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, 0.35, dt * 8);
       this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, -0.25, dt * 8);
+      this.leftShin.rotation.x = THREE.MathUtils.lerp(this.leftShin.rotation.x, 0.55, dt * 8);
+      this.rightShin.rotation.x = THREE.MathUtils.lerp(this.rightShin.rotation.x, 0.35, dt * 8);
       this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, -0.5, dt * 8);
       this.rightArm.rotation.x = THREE.MathUtils.lerp(this.rightArm.rotation.x, -0.5, dt * 8);
-      this.torsoGroup.position.y = 0.88;
+      this.torsoGroup.position.y = 0.9;
       this.torsoGroup.rotation.x = 0.08;
     } else {
-      const breath = Math.sin(elapsed * 2.1) * 0.012;
+      const breathRate = atmosphere === 'horror' || isInjured ? 3.4 : 2.0;
+      const breath = Math.sin(elapsed * breathRate) * (atmosphere === 'horror' ? 0.017 : 0.011);
       this.leftLeg.rotation.x = THREE.MathUtils.lerp(this.leftLeg.rotation.x, 0, dt * 9);
       this.rightLeg.rotation.x = THREE.MathUtils.lerp(this.rightLeg.rotation.x, 0, dt * 9);
-      this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, 0.04, dt * 9);
+      this.leftShin.rotation.x = THREE.MathUtils.lerp(this.leftShin.rotation.x, this.crouchLerp * 0.45, dt * 9);
+      this.rightShin.rotation.x = THREE.MathUtils.lerp(this.rightShin.rotation.x, this.crouchLerp * 0.45, dt * 9);
+      this.leftArm.rotation.x = THREE.MathUtils.lerp(this.leftArm.rotation.x, isInjured ? -0.35 : 0.04, dt * 9);
+      this.leftForearm.rotation.x = THREE.MathUtils.lerp(this.leftForearm.rotation.x, isInjured ? -0.65 : -0.14, dt * 9);
       this.rightArm.rotation.x = THREE.MathUtils.lerp(
         this.rightArm.rotation.x,
         this.flashlightOn ? -0.82 : 0.04,
         dt * 9
       );
-      this.torsoGroup.position.y = 0.88 - this.crouchLerp * 0.24 + breath;
-      this.torsoGroup.rotation.x = THREE.MathUtils.lerp(
-        this.torsoGroup.rotation.x,
-        this.isCrouching ? 0.3 : 0,
+      this.rightForearm.rotation.x = THREE.MathUtils.lerp(
+        this.rightForearm.rotation.x,
+        this.flashlightOn ? -0.32 : -0.14,
         dt * 9
       );
+      this.torsoGroup.position.y = 0.9 - this.crouchLerp * 0.24 + breath;
+      this.torsoGroup.rotation.x = THREE.MathUtils.lerp(
+        this.torsoGroup.rotation.x,
+        this.isCrouching ? 0.3 : isInjured ? 0.12 : 0,
+        dt * 9
+      );
+      this.torsoGroup.rotation.y = THREE.MathUtils.lerp(this.torsoGroup.rotation.y, 0, dt * 7);
+      this.torsoGroup.rotation.z = THREE.MathUtils.lerp(this.torsoGroup.rotation.z, isInjured ? 0.08 : 0, dt * 7);
       this.stepTimer = 0.22;
     }
 
-    // Subtle crouch hip compression on legs
-    this.leftLeg.position.y = 0.78 - this.crouchLerp * 0.16;
-    this.rightLeg.position.y = 0.78 - this.crouchLerp * 0.16;
+    this.leftLeg.position.y = 0.8 - this.crouchLerp * 0.16;
+    this.rightLeg.position.y = 0.8 - this.crouchLerp * 0.16;
+    const nervousLook =
+      !isMoving && atmosphere === 'horror' && this.stats.stress > 55
+        ? Math.sin(elapsed * 1.15) * 0.18
+        : 0;
+    this.headGroup.rotation.y = THREE.MathUtils.lerp(this.headGroup.rotation.y, nervousLook, dt * 4);
     this.headGroup.rotation.x = THREE.MathUtils.clamp(-this.camPitch * 0.28, -0.25, 0.25);
   }
 
   private buildDevModel(): void {
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xc9966f, roughness: 0.72 });
-    const hairMat = new THREE.MeshStandardMaterial({ color: 0x1a1715, roughness: 0.88 });
-    const shirtMat = new THREE.MeshStandardMaterial({ color: 0x4b6b8a, roughness: 0.8 }); // Casual slate-blue college shirt
-    const jeansMat = new THREE.MeshStandardMaterial({ color: 0x263242, roughness: 0.88 });
-    const shoeMat = new THREE.MeshStandardMaterial({ color: 0x222226, roughness: 0.7 });
-    const soleMat = new THREE.MeshStandardMaterial({ color: 0xd9d4ca, roughness: 0.6 });
-    const bagMat = new THREE.MeshStandardMaterial({ color: 0x2f2d2b, roughness: 0.9 });
-    const lanyardMat = new THREE.MeshStandardMaterial({ color: 0xb63d34, roughness: 0.5 });
+    const skinMat = new THREE.MeshPhysicalMaterial({
+      color: 0xc9936c,
+      roughness: 0.56,
+      metalness: 0.02,
+      sheen: 0.25,
+      sheenColor: new THREE.Color(0xe6b595),
+      sheenRoughness: 0.7
+    });
+    const hairMat = new THREE.MeshStandardMaterial({ color: 0x141212, roughness: 0.84, metalness: 0.08 });
+    const shirtMat = new THREE.MeshStandardMaterial({ color: 0x1d2b3c, roughness: 0.86, metalness: 0.05 });
+    const collarMat = new THREE.MeshStandardMaterial({ color: 0x162230, roughness: 0.86 });
+    const jeansMat = new THREE.MeshStandardMaterial({ color: 0x19202c, roughness: 0.9, metalness: 0.04 });
+    const shoeMat = new THREE.MeshStandardMaterial({ color: 0x1e1f24, roughness: 0.55, metalness: 0.1 });
+    const soleMat = new THREE.MeshStandardMaterial({ color: 0xd8d2c6, roughness: 0.65 });
+    const bagMat = new THREE.MeshStandardMaterial({ color: 0x262528, roughness: 0.88, metalness: 0.08 });
+    const lanyardMat = new THREE.MeshStandardMaterial({ color: 0xb63d34, roughness: 0.55 });
+
+    // Ground contact shadow disc
+    this.contactShadow = createContactShadowDisc(0.42, 0.46);
+    this.root.add(this.contactShadow);
 
     this.torsoGroup = new THREE.Group();
-    this.torsoGroup.position.y = 0.88;
+    this.torsoGroup.position.y = 0.9;
     this.bodyPivot.add(this.torsoGroup);
 
-    // Torso (shirt)
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.54, 0.23), shirtMat);
-    torso.position.y = 0.27;
-    torso.castShadow = true;
-    torso.receiveShadow = true;
-    this.torsoGroup.add(torso);
+    // Sculpted tapered torso & pelvis (organic capsule-based silhouette, not a sharp box!)
+    const pelvis = new THREE.Mesh(new THREE.CylinderGeometry(0.185, 0.17, 0.16, 14), jeansMat);
+    pelvis.scale.set(1.08, 1, 0.72);
+    pelvis.position.y = -0.02;
+    pelvis.castShadow = true;
+    this.torsoGroup.add(pelvis);
 
-    // Collar + Day Scholar ID lanyard
-    const collar = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.085, 0.11, 0.06, 12),
-      new THREE.MeshStandardMaterial({ color: 0x3b5670, roughness: 0.8 })
-    );
-    collar.position.y = 0.55;
+    const chest = new THREE.Mesh(new THREE.CylinderGeometry(0.215, 0.175, 0.48, 16), shirtMat);
+    chest.scale.set(1.06, 1, 0.68);
+    chest.position.y = 0.27;
+    chest.castShadow = true;
+    chest.receiveShadow = true;
+    this.torsoGroup.add(chest);
+
+    // Rounded shoulders cap
+    const shoulderCap = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.28, 6, 12), shirtMat);
+    shoulderCap.rotation.z = Math.PI / 2;
+    shoulderCap.position.set(0, 0.47, 0);
+    shoulderCap.castShadow = true;
+    this.torsoGroup.add(shoulderCap);
+
+    // Shirt collar + Day Scholar ID lanyard & metallic clip
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.022, 8, 16), collarMat);
+    collar.rotation.x = Math.PI / 2;
+    collar.position.y = 0.53;
     this.torsoGroup.add(collar);
 
-    const lanyard = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.22, 0.015), lanyardMat);
-    lanyard.position.set(0, 0.38, 0.12);
+    const lanyard = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.22, 0.012), lanyardMat);
+    lanyard.position.set(0, 0.37, 0.145);
     this.torsoGroup.add(lanyard);
 
     const idCard = new THREE.Mesh(
-      new THREE.BoxGeometry(0.075, 0.1, 0.014),
-      new THREE.MeshStandardMaterial({ color: 0xf1ede4, roughness: 0.5 })
+      new THREE.BoxGeometry(0.078, 0.105, 0.012),
+      new THREE.MeshStandardMaterial({ color: 0xf1ede4, roughness: 0.38, metalness: 0.1 })
     );
-    idCard.position.set(0, 0.25, 0.122);
+    idCard.position.set(0, 0.24, 0.15);
     this.torsoGroup.add(idCard);
 
-    // College Backpack
-    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.42, 0.17), bagMat);
-    pack.position.set(0, 0.29, -0.19);
+    // Detailed contoured College Backpack with side pockets & zipper trim
+    const pack = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.22, 6, 14), bagMat);
+    pack.scale.set(1.18, 1.0, 0.68);
+    pack.position.set(0, 0.29, -0.2);
     pack.castShadow = true;
     this.torsoGroup.add(pack);
 
     const pocket = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.16, 0.05),
-      new THREE.MeshStandardMaterial({ color: 0x3c3a37, roughness: 0.9 })
+      new THREE.BoxGeometry(0.24, 0.16, 0.06),
+      new THREE.MeshStandardMaterial({ color: 0x363438, roughness: 0.85 })
     );
-    pocket.position.set(0, 0.2, -0.285);
+    pocket.position.set(0, 0.2, -0.29);
     this.torsoGroup.add(pocket);
 
-    // Shoulder straps
-    [-0.13, 0.13].forEach((sx) => {
-      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.42, 0.25), bagMat);
-      strap.position.set(sx, 0.33, 0);
+    [-0.125, 0.125].forEach((sx) => {
+      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.42, 0.28), bagMat);
+      strap.position.set(sx, 0.32, -0.01);
       this.torsoGroup.add(strap);
     });
 
-    // Head
+    // Sculpted Head (cranial sphere + tapered jaw + nose + ears + glossy eyes + layered hair)
     this.headGroup = new THREE.Group();
-    this.headGroup.position.y = 0.62;
+    this.headGroup.position.y = 0.61;
     this.torsoGroup.add(this.headGroup);
 
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.1, 10), skinMat);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.068, 0.12, 12), skinMat);
     neck.position.y = -0.02;
     this.headGroup.add(neck);
 
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.26, 0.24), skinMat);
-    head.position.y = 0.13;
-    head.castShadow = true;
-    this.headGroup.add(head);
+    const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.128, 18, 14), skinMat);
+    cranium.scale.set(0.94, 1.08, 1.0);
+    cranium.position.y = 0.145;
+    cranium.castShadow = true;
+    this.headGroup.add(cranium);
 
-    // Hair cap + front sweep
-    const hairTop = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.1, 0.26), hairMat);
-    hairTop.position.set(0, 0.25, -0.01);
-    this.headGroup.add(hairTop);
+    const jaw = new THREE.Mesh(new THREE.CylinderGeometry(0.092, 0.068, 0.1, 14), skinMat);
+    jaw.position.set(0, 0.065, 0.018);
+    this.headGroup.add(jaw);
 
-    const hairBack = new THREE.Mesh(new THREE.BoxGeometry(0.255, 0.18, 0.07), hairMat);
-    hairBack.position.set(0, 0.15, -0.1);
-    this.headGroup.add(hairBack);
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.018, 0.045, 6), skinMat);
+    nose.rotation.x = Math.PI * 0.42;
+    nose.position.set(0, 0.125, 0.128);
+    this.headGroup.add(nose);
 
-    // Eyes
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x161414 });
-    [-0.055, 0.055].forEach((ex) => {
-      const eye = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.022, 0.02), eyeMat);
-      eye.position.set(ex, 0.145, 0.122);
-      this.headGroup.add(eye);
+    [-0.118, 0.118].forEach((ex) => {
+      const ear = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 8), skinMat);
+      ear.scale.set(0.55, 1.15, 0.75);
+      ear.position.set(ex, 0.135, 0);
+      this.headGroup.add(ear);
     });
 
-    // Arms
-    this.leftArm = this.createArm(-0.28, shirtMat, skinMat);
-    this.rightArm = this.createArm(0.28, shirtMat, skinMat);
+    // Layered sculpted hair volume
+    const hairMain = new THREE.Mesh(new THREE.SphereGeometry(0.136, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.62), hairMat);
+    hairMain.scale.set(0.96, 1.05, 1.04);
+    hairMain.position.set(0, 0.158, -0.01);
+    hairMain.castShadow = true;
+    this.headGroup.add(hairMain);
+
+    const hairSweep = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.11, 5, 10), hairMat);
+    hairSweep.rotation.z = Math.PI * 0.42;
+    hairSweep.position.set(0.02, 0.255, 0.055);
+    this.headGroup.add(hairSweep);
+
+    // Realistic eyes (sclera + dark iris + eyebrow)
+    const scleraMat = new THREE.MeshStandardMaterial({ color: 0xf4f2ee, roughness: 0.12, metalness: 0.05 });
+    const irisMat = new THREE.MeshStandardMaterial({ color: 0x1b1512, roughness: 0.08, metalness: 0.2 });
+    [-0.044, 0.044].forEach((ex) => {
+      const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.019, 10, 8), scleraMat);
+      sclera.scale.set(1.15, 0.72, 0.6);
+      sclera.position.set(ex, 0.15, 0.112);
+      this.headGroup.add(sclera);
+
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 8), irisMat);
+      iris.position.set(ex, 0.15, 0.122);
+      this.headGroup.add(iris);
+
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.01, 0.012), hairMat);
+      brow.position.set(ex, 0.178, 0.118);
+      this.headGroup.add(brow);
+    });
+
+    // Articulated Arms (upper + forearm/elbow + hand + handheld metallic flashlight on right hand)
+    const leftA = this.createArticulatedArm(-0.26, shirtMat, skinMat, false);
+    this.leftArm = leftA.upper;
+    this.leftForearm = leftA.forearm;
+
+    const rightA = this.createArticulatedArm(0.26, shirtMat, skinMat, true);
+    this.rightArm = rightA.upper;
+    this.rightForearm = rightA.forearm;
     this.torsoGroup.add(this.leftArm, this.rightArm);
 
-    // Legs
-    this.leftLeg = this.createLeg(-0.115, jeansMat, shoeMat, soleMat);
-    this.rightLeg = this.createLeg(0.115, jeansMat, shoeMat, soleMat);
+    // Articulated Legs (thigh + knee + calf + contoured sneaker)
+    const leftL = this.createArticulatedLeg(-0.11, jeansMat, shoeMat, soleMat);
+    this.leftLeg = leftL.thigh;
+    this.leftShin = leftL.shin;
+
+    const rightL = this.createArticulatedLeg(0.11, jeansMat, shoeMat, soleMat);
+    this.rightLeg = rightL.thigh;
+    this.rightShin = rightL.shin;
     this.bodyPivot.add(this.leftLeg, this.rightLeg);
   }
 
-  private createArm(
+  private createArticulatedArm(
     offsetX: number,
     shirtMat: THREE.Material,
-    skinMat: THREE.Material
-  ): THREE.Group {
-    const group = new THREE.Group();
-    group.position.set(offsetX, 0.48, 0);
+    skinMat: THREE.Material,
+    withTorch: boolean
+  ): { upper: THREE.Group; forearm: THREE.Group } {
+    const upper = new THREE.Group();
+    upper.position.set(offsetX, 0.47, 0);
 
-    const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.26, 0.13), shirtMat);
+    const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.056, 0.16, 6, 10), shirtMat);
     sleeve.position.y = -0.11;
     sleeve.castShadow = true;
-    group.add(sleeve);
+    upper.add(sleeve);
 
-    const forearm = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.26, 0.1), skinMat);
-    forearm.position.y = -0.35;
-    forearm.castShadow = true;
-    group.add(forearm);
+    const forearm = new THREE.Group();
+    forearm.position.y = -0.24;
+    upper.add(forearm);
 
-    const hand = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.09, 0.09), skinMat);
-    hand.position.y = -0.5;
-    group.add(hand);
+    const lowerMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.044, 0.16, 6, 10), skinMat);
+    lowerMesh.position.y = -0.11;
+    lowerMesh.castShadow = true;
+    forearm.add(lowerMesh);
 
-    return group;
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.044, 10, 8), skinMat);
+    hand.scale.set(0.85, 1.15, 0.72);
+    hand.position.y = -0.24;
+    forearm.add(hand);
+
+    if (withTorch) {
+      const torchBody = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.022, 0.018, 0.16, 10),
+        new THREE.MeshStandardMaterial({ color: 0x20242a, metalness: 0.82, roughness: 0.28 })
+      );
+      torchBody.rotation.x = Math.PI / 2;
+      torchBody.position.set(0, -0.25, 0.06);
+      const lens = new THREE.Mesh(
+        new THREE.CircleGeometry(0.02, 10),
+        new THREE.MeshBasicMaterial({ color: 0xfff5d8 })
+      );
+      lens.position.set(0, 0.082, 0);
+      lens.rotation.x = -Math.PI / 2;
+      torchBody.add(lens);
+      torchBody.visible = false;
+      this.flashlightTorch = torchBody;
+      forearm.add(torchBody);
+    }
+
+    return { upper, forearm };
   }
 
-  private createLeg(
+  private createArticulatedLeg(
     offsetX: number,
     jeansMat: THREE.Material,
     shoeMat: THREE.Material,
     soleMat: THREE.Material
-  ): THREE.Group {
-    const group = new THREE.Group();
-    group.position.set(offsetX, 0.78, 0);
+  ): { thigh: THREE.Group; shin: THREE.Group } {
+    const thigh = new THREE.Group();
+    thigh.position.set(offsetX, 0.8, 0);
 
-    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.155, 0.66, 0.165), jeansMat);
-    leg.position.y = -0.33;
-    leg.castShadow = true;
-    leg.receiveShadow = true;
-    group.add(leg);
+    const upperLeg = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.24, 6, 12), jeansMat);
+    upperLeg.position.y = -0.18;
+    upperLeg.castShadow = true;
+    upperLeg.receiveShadow = true;
+    thigh.add(upperLeg);
 
-    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.1, 0.27), shoeMat);
-    shoe.position.set(0, -0.71, 0.045);
+    const shin = new THREE.Group();
+    shin.position.y = -0.38;
+    thigh.add(shin);
+
+    const calf = new THREE.Mesh(new THREE.CapsuleGeometry(0.062, 0.24, 6, 12), jeansMat);
+    calf.position.y = -0.17;
+    calf.castShadow = true;
+    calf.receiveShadow = true;
+    shin.add(calf);
+
+    const shoe = new THREE.Mesh(new THREE.CapsuleGeometry(0.056, 0.14, 6, 10), shoeMat);
+    shoe.rotation.x = Math.PI / 2;
+    shoe.position.set(0, -0.35, 0.05);
     shoe.castShadow = true;
-    group.add(shoe);
+    shin.add(shoe);
 
-    const sole = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.03, 0.275), soleMat);
-    sole.position.set(0, -0.765, 0.045);
-    group.add(sole);
+    const sole = new THREE.Mesh(new THREE.BoxGeometry(0.125, 0.026, 0.245), soleMat);
+    sole.position.set(0, -0.395, 0.05);
+    shin.add(sole);
 
-    return group;
+    return { thigh, shin };
   }
 }

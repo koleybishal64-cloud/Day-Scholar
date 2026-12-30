@@ -10,7 +10,15 @@ export type SceneId =
   | 'library'
   | 'auditorium'
   | 'dimension'
-  | 'hospital';
+  | 'hospital'
+  | 'nightmare_hub'
+  | 'exam_block'
+  | 'hostel_block'
+  | 'flooded_lab'
+  | 'theatre_workshop'
+  | 'infinite_library'
+  | 'admin_tower'
+  | 'final_nightmare';
 
 export type GameMode = 'menu' | 'playing' | 'dialogue' | 'paused' | 'cinematic' | 'gameover' | 'ending';
 
@@ -31,14 +39,32 @@ export type BossId =
   | 'hod'
   | 'principal';
 
+export type NightmareBossId =
+  | 'last_student'
+  | 'warden'
+  | 'drowned_professor'
+  | 'puppet_master'
+  | 'memory_eater'
+  | 'headmaster'
+  | 'the_one_waiting';
+
+export interface PlayerUpgrades {
+  echoSenseUpgraded: boolean;
+  staminaUpgraded: boolean;
+  pulseBreakUpgraded: boolean;
+  mindflareMastered: boolean;
+  memoryResistAdvanced: boolean;
+  finalUpgrade: boolean;
+}
+
 export interface BossHudState {
   visible: boolean;
-  id: BossId;
+  id: BossId | NightmareBossId;
   name: string;
   title: string;
   hp: number;
   maxHp: number;
-  phase: 1 | 2;
+  phase: 1 | 2 | 3 | 4;
   exposed: boolean;
   stunned: boolean;
   weaknessHint: string;
@@ -57,8 +83,17 @@ export interface AbilityState {
   activeTimer: number;
 }
 
+export type ShadowQuality = 'off' | 'low' | 'medium' | 'high' | 'ultra';
+
 export interface GameSettings {
   quality: GraphicsQuality;
+  renderScale: number; // 0.6 to 1.25
+  shadowQuality: ShadowQuality;
+  postProcessing: boolean;
+  bloom: boolean;
+  fogQuality: 'low' | 'medium' | 'high';
+  viewDistance: number; // 75 to 180
+  cameraMotion: boolean;
   volume: number; // 0 to 1
   sensitivity: number; // 0.3 to 2.5
   invertY: boolean;
@@ -131,6 +166,9 @@ export interface SaveData {
   inventory: InventoryItem[];
   abilitiesUnlocked: boolean;
   bossesDefeated: BossId[];
+  nightmareDefeated?: NightmareBossId[];
+  upgrades?: Partial<PlayerUpgrades>;
+  secretsFound?: string[];
   checkpointName: string;
 }
 

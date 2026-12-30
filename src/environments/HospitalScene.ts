@@ -17,10 +17,11 @@ export class HospitalScene {
   private readonly ecgCanvas: HTMLCanvasElement;
   private readonly ecgCtx: CanvasRenderingContext2D;
   private readonly ecgTex: THREE.CanvasTexture;
+  private readonly idCardTex: THREE.CanvasTexture;
   private readonly hodLight: THREE.PointLight;
   private beepTimer = 0;
   private ecgPhase = 0;
-  private focusOnHod = false;
+  private focusMode: 'friends' | 'id_card' | 'hod' = 'friends';
 
   constructor(scene: THREE.Scene, collision: CollisionWorld, _callbacks: HospitalCallbacks) {
     this.scene = scene;
@@ -191,8 +192,63 @@ export class HospitalScene {
       bottomColor: 0x262936,
       accentColor: 0xe6cfa8
     });
-    this.friends.push(kunal, ishan, shetal);
-    this.group.add(kunal.group, ishan.group, shetal.group);
+    const doctor = new NpcActor({
+      name: 'Doctor',
+      x: 1.75,
+      z: -0.65,
+      yaw: -0.55,
+      skinColor: 0xc89a78,
+      hairColor: 0x32302e,
+      topColor: 0xf4f8fa,
+      bottomColor: 0x2c343c,
+      accentColor: 0x52a8c2
+    });
+    this.friends.push(kunal, ishan, shetal, doctor);
+    this.group.add(kunal.group, ishan.group, shetal.group, doctor.group);
+
+    // Bedside table with Dev's College ID Card showing the erased Exam Hall name ("RAGHAV SEN — ROLL 047")!
+    const nightStand = new THREE.Mesh(
+      new THREE.BoxGeometry(0.68, 0.78, 0.56),
+      new THREE.MeshStandardMaterial({ color: 0xdfe6ea, roughness: 0.5 })
+    );
+    nightStand.position.set(-1.35, 0.39, 1.85);
+    this.group.add(nightStand);
+
+    const idCanvas = document.createElement('canvas');
+    idCanvas.width = 256;
+    idCanvas.height = 160;
+    const idCtx = idCanvas.getContext('2d')!;
+    idCtx.fillStyle = '#f6f2e8';
+    idCtx.fillRect(0, 0, 256, 160);
+    idCtx.fillStyle = '#203a5c';
+    idCtx.fillRect(0, 0, 256, 36);
+    idCtx.fillStyle = '#ffffff';
+    idCtx.font = 'bold 14px sans-serif';
+    idCtx.fillText('ENGINEERING COLLEGE ID', 28, 24);
+    idCtx.fillStyle = '#2b303a';
+    idCtx.fillRect(16, 48, 66, 82);
+    idCtx.fillStyle = '#c89b74';
+    idCtx.fillRect(32, 62, 34, 34);
+    idCtx.fillStyle = '#1b2844';
+    idCtx.fillRect(24, 98, 50, 32);
+    idCtx.fillStyle = '#a81c28';
+    idCtx.font = 'bold 18px monospace';
+    idCtx.fillText('RAGHAV SEN', 96, 82);
+    idCtx.fillStyle = '#1d2430';
+    idCtx.font = 'bold 16px monospace';
+    idCtx.fillText('ROLL NO: 047', 96, 110);
+    idCtx.font = '12px sans-serif';
+    idCtx.fillStyle = '#5c6672';
+    idCtx.fillText('DAY SCHOLAR', 96, 134);
+    this.idCardTex = new THREE.CanvasTexture(idCanvas);
+
+    const idCardMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.28, 0.015, 0.18),
+      new THREE.MeshStandardMaterial({ map: this.idCardTex, roughness: 0.35 })
+    );
+    idCardMesh.position.set(-1.32, 0.79, 1.82);
+    idCardMesh.rotation.y = 0.35;
+    this.group.add(idCardMesh);
 
     // THE HOD — standing motionless in the corridor behind the glass door with a cold smile!
     this.hod = new NpcActor({
@@ -223,18 +279,32 @@ export class HospitalScene {
   }
 
   public setHodReveal(visible: boolean): void {
-    this.focusOnHod = visible;
+    this.focusMode = visible ? 'hod' : 'friends';
     this.hod.group.visible = visible;
     this.hodLight.intensity = visible ? 6.5 : 0;
   }
 
+  public setCameraFocus(mode: 'friends' | 'id_card' | 'hod'): void {
+    this.focusMode = mode;
+    if (mode === 'hod') {
+      this.hod.group.visible = true;
+      this.hodLight.intensity = 6.8;
+    }
+  }
+
   public getCameraTransform(elapsed: number): { pos: THREE.Vector3; look: THREE.Vector3 } {
-    if (this.focusOnHod) {
+    if (this.focusMode === 'hod') {
       // Slow chilling zoom toward the glass door & the HOD's smiling face!
       const sway = Math.sin(elapsed * 0.7) * 0.04;
       return {
         pos: new THREE.Vector3(sway, 1.84, -0.35),
         look: new THREE.Vector3(0, 1.86, -4.45)
+      };
+    }
+    if (this.focusMode === 'id_card') {
+      return {
+        pos: new THREE.Vector3(-0.82, 1.24, 2.08),
+        look: new THREE.Vector3(-1.32, 0.79, 1.82)
       };
     }
     return {
@@ -257,7 +327,7 @@ export class HospitalScene {
     // Live ECG waveform + steady beep
     this.ecgPhase += dt * 1.1;
     this.beepTimer += dt;
-    const beatInterval = this.focusOnHod ? 0.68 : 1.05;
+    const beatInterval = this.focusMode === 'hod' ? 0.64 : this.focusMode === 'id_card' ? 0.82 : 1.05;
     if (this.beepTimer >= beatInterval) {
       this.beepTimer = 0;
       onBeep?.();
@@ -270,13 +340,15 @@ export class HospitalScene {
     this.scene.remove(this.group);
     disposeObject3D(this.group);
     this.ecgTex.dispose();
+    this.idCardTex.dispose();
   }
 
   private drawEcg(): void {
     const ctx = this.ecgCtx;
+    const tense = this.focusMode === 'hod' || this.focusMode === 'id_card';
     ctx.fillStyle = '#071412';
     ctx.fillRect(0, 0, 256, 128);
-    ctx.strokeStyle = this.focusOnHod ? '#ff6464' : '#4ef29c';
+    ctx.strokeStyle = tense ? '#ff6464' : '#4ef29c';
     ctx.lineWidth = 3;
     ctx.beginPath();
     for (let x = 0; x < 256; x += 2) {
@@ -290,9 +362,9 @@ export class HospitalScene {
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
-    ctx.fillStyle = this.focusOnHod ? '#ff8888' : '#7affb8';
+    ctx.fillStyle = tense ? '#ff8888' : '#7affb8';
     ctx.font = 'bold 16px monospace';
-    ctx.fillText(this.focusOnHod ? 'BPM: 118' : 'BPM: 76', 14, 24);
+    ctx.fillText(this.focusMode === 'hod' ? 'BPM: 132' : this.focusMode === 'id_card' ? 'BPM: 108' : 'BPM: 76', 14, 24);
     this.ecgTex.needsUpdate = true;
   }
 }

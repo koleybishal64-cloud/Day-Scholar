@@ -1,6 +1,15 @@
 import * as THREE from 'three';
 import type { CollisionWorld } from '../core/CollisionWorld';
 import { disposeObject3D } from '../core/disposeUtils';
+import {
+  createFluorescentFixture,
+  createOverheadPipeRun,
+  createSwitchboardProp,
+  createVolumetricCone,
+  createWetPuddle
+} from '../core/GraphicsPipeline';
+import { createWetReflectiveFloorMaterial, updateWetFloorUniforms } from '../core/ReflectiveFloorShader';
+import { createRealisticWaterMaterial } from '../core/WaterShader';
 import { NpcActor } from '../entities/NpcActor';
 import type { AtmosphereMode, HidingSpot, Interactable } from '../types';
 import { createTextureLibrary, type TextureLibrary } from './textures';
@@ -50,13 +59,23 @@ export class CollegeCampus {
   private lampBulbMats: THREE.MeshStandardMaterial[] = [];
   private upperWindowMats: THREE.MeshStandardMaterial[] = [];
   private ceilingFans: THREE.Group[] = [];
-  private pondMat!: THREE.MeshStandardMaterial;
+  private pondMat!: THREE.ShaderMaterial;
+  private rainPoints!: THREE.Points;
+  private wetPuddles: THREE.Mesh[] = [];
+  private lampCones: THREE.Mesh[] = [];
   private classroomDoorPivot!: THREE.Group;
   private classroomDoorOpen = false;
   private doorTargetAngle = 0;
   private atmosphere: AtmosphereMode = 'day';
   private interactables: Interactable[] = [];
   private moonMesh!: THREE.Mesh;
+  private moonHalo!: THREE.Mesh;
+  private signMat!: THREE.MeshStandardMaterial;
+  private blackboardMat!: THREE.MeshStandardMaterial;
+  private wetRoadMat!: THREE.ShaderMaterial;
+  private wetCorridorMat!: THREE.ShaderMaterial;
+  private corridorRedLight!: THREE.PointLight;
+  private classroomGodRays: THREE.Mesh[] = [];
   private clockMinuteHand!: THREE.Mesh;
   private clockHourHand!: THREE.Mesh;
   private markerMeshes: THREE.Mesh[] = [];
@@ -106,6 +125,7 @@ export class CollegeCampus {
     this.buildTrees();
     this.buildHidingSpots(callbacks.onToggleHide);
     this.buildHorrorParticles();
+    this.buildCampusRealismDetails();
     this.buildPhase4Elements(callbacks);
     this.buildNpcs(callbacks);
 
@@ -116,6 +136,10 @@ export class CollegeCampus {
 
   public getInteractables(): Interactable[] {
     return this.interactables;
+  }
+
+  public getWetFloorMaterials(): THREE.ShaderMaterial[] {
+    return [this.wetRoadMat, this.wetCorridorMat].filter(Boolean);
   }
 
   public setAtmosphere(mode: AtmosphereMode): void {
@@ -177,9 +201,41 @@ export class CollegeCampus {
       }
     });
 
-    // Subtle pond water drift
-    this.textures.water.offset.x = (elapsed * 0.025) % 1;
-    this.textures.water.offset.y = Math.sin(elapsed * 0.2) * 0.04;
+    // Animate GLSL Pond Water Shader (waves, Fresnel, Dev proximity ripples, ritual distortion)
+    if (this.pondMat) {
+      this.pondMat.uniforms.uTime.value = elapsed;
+      if (playerPos) {
+        this.pondMat.uniforms.uPlayerPos.value.copy(playerPos);
+      }
+      this.pondMat.uniforms.uRitualIntensity.value = this.ritualRing?.visible ? 1.0 : this.atmosphere === 'horror' ? 0.22 : 0.0;
+    }
+
+    // Animate rain-slick wet asphalt road & wet CSE corridor mirror reflections!
+    if (this.wetRoadMat) {
+      updateWetFloorUniforms(this.wetRoadMat, elapsed);
+    }
+    if (this.wetCorridorMat) {
+      updateWetFloorUniforms(this.wetCorridorMat, elapsed);
+    }
+    if (this.corridorRedLight) {
+      this.corridorRedLight.intensity =
+        this.atmosphere === 'horror'
+          ? 9.5 + Math.sin(elapsed * 5.2) * 2.2
+          : this.atmosphere === 'dusk'
+            ? 3.2
+            : 0;
+    }
+
+    // Animate Horror Night rain curtains
+    if (this.rainPoints && this.rainPoints.visible) {
+      const attr = this.rainPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < attr.count; i++) {
+        let y = attr.getY(i) - dt * 15.5;
+        if (y < 0.1) y = 13.5;
+        attr.setY(i, y);
+      }
+      attr.needsUpdate = true;
+    }
 
     // Flicker corridor & courtyard lights in dusk / horror
     this.flickerLights.forEach((fl, i) => {
@@ -643,6 +699,27 @@ export class CollegeCampus {
       this.hemiLight.groundColor.set(0x7c6648);
       this.hemiLight.intensity = 1.05;
       this.moonMesh.visible = false;
+      if (this.moonHalo) this.moonHalo.visible = false;
+      if (this.signMat) {
+        this.signMat.emissive.set(0x000000);
+        this.signMat.emissiveIntensity = 0;
+      }
+      if (this.blackboardMat) {
+        this.blackboardMat.map = this.textures.blackboard;
+        this.blackboardMat.needsUpdate = true;
+      }
+      if (this.wetRoadMat) {
+        this.wetRoadMat.uniforms.uWetness.value = 0.08;
+        this.wetRoadMat.uniforms.uFogColor.value.set(0xdcc9ab);
+        this.wetRoadMat.uniforms.uFogDensity.value = 0.011;
+        this.wetRoadMat.uniforms.uSkyReflect.value.set(0x88b4dc);
+      }
+      if (this.wetCorridorMat) {
+        this.wetCorridorMat.uniforms.uWetness.value = 0.15;
+        this.wetCorridorMat.uniforms.uFogColor.value.set(0xdcc9ab);
+        this.wetCorridorMat.uniforms.uFogDensity.value = 0.011;
+      }
+      this.classroomGodRays.forEach((r) => (r.visible = true));
       this.lampBulbMats.forEach((m) => {
         m.emissive.set(0xffd7a0);
         m.emissiveIntensity = 0.08;
@@ -652,9 +729,10 @@ export class CollegeCampus {
         m.emissive.set(0x000000);
         m.emissiveIntensity = 0;
       });
-      this.pondMat.color.set(0x3a6a66);
-      this.pondMat.emissive.set(0x000000);
-      this.pondMat.emissiveIntensity = 0;
+      this.pondMat.uniforms.uDeepColor.value.set(0x16383a);
+      this.pondMat.uniforms.uShallowColor.value.set(0x3b7670);
+      this.pondMat.uniforms.uSkyColor.value.set(0x9bc4e6);
+      this.pondMat.uniforms.uSpecularColor.value.set(0xfff1cc);
     } else if (mode === 'dusk') {
       this.skyMat.uniforms.uTop.value.set(0x1b2038);
       this.skyMat.uniforms.uHorizon.value.set(0xb66041);
@@ -667,6 +745,27 @@ export class CollegeCampus {
       this.hemiLight.groundColor.set(0x2f2523);
       this.hemiLight.intensity = 0.55;
       this.moonMesh.visible = false;
+      if (this.moonHalo) this.moonHalo.visible = false;
+      if (this.signMat) {
+        this.signMat.emissive.set(0xffb454);
+        this.signMat.emissiveIntensity = 0.65;
+      }
+      if (this.blackboardMat) {
+        this.blackboardMat.map = this.textures.blackboard;
+        this.blackboardMat.needsUpdate = true;
+      }
+      if (this.wetRoadMat) {
+        this.wetRoadMat.uniforms.uWetness.value = 0.55;
+        this.wetRoadMat.uniforms.uFogColor.value.set(0x4d3a46);
+        this.wetRoadMat.uniforms.uFogDensity.value = 0.018;
+        this.wetRoadMat.uniforms.uSkyReflect.value.set(0x8c5442);
+      }
+      if (this.wetCorridorMat) {
+        this.wetCorridorMat.uniforms.uWetness.value = 0.6;
+        this.wetCorridorMat.uniforms.uFogColor.value.set(0x4d3a46);
+        this.wetCorridorMat.uniforms.uFogDensity.value = 0.018;
+      }
+      this.classroomGodRays.forEach((r) => (r.visible = true));
       this.lampBulbMats.forEach((m) => {
         m.emissive.set(0xffc97a);
         m.emissiveIntensity = 1.1;
@@ -676,22 +775,45 @@ export class CollegeCampus {
         m.emissive.set(0xffb463);
         m.emissiveIntensity = i % 3 === 0 ? 0.5 : 0.04;
       });
-      this.pondMat.color.set(0x22363d);
-      this.pondMat.emissive.set(0x0b171b);
-      this.pondMat.emissiveIntensity = 0.25;
+      this.pondMat.uniforms.uDeepColor.value.set(0x0d1b24);
+      this.pondMat.uniforms.uShallowColor.value.set(0x28434a);
+      this.pondMat.uniforms.uSkyColor.value.set(0xb66041);
+      this.pondMat.uniforms.uSpecularColor.value.set(0xffb472);
     } else {
-      // Horror Night
-      this.skyMat.uniforms.uTop.value.set(0x05070c);
-      this.skyMat.uniforms.uHorizon.value.set(0x142228);
-      this.fog.color.set(0x0c1317);
-      this.fog.density = 0.036;
-      this.sunLight.color.set(0x7ca2bd);
-      this.sunLight.intensity = 0.58;
-      this.sunLight.position.set(-18, 28, -16);
-      this.hemiLight.color.set(0x2a3e4d);
-      this.hemiLight.groundColor.set(0x0d0d10);
-      this.hemiLight.intensity = 0.28;
+      // Horror Night — Dark blue-grey cinema fog, luminous full moon, rain-slick mirror road & red corridor beacon!
+      this.skyMat.uniforms.uTop.value.set(0x04070d);
+      this.skyMat.uniforms.uHorizon.value.set(0x13202e);
+      this.fog.color.set(0x0a1119);
+      this.fog.density = 0.032;
+      this.sunLight.color.set(0x7ca6cc);
+      this.sunLight.intensity = 0.62;
+      this.sunLight.position.set(-14, 28, -22);
+      this.hemiLight.color.set(0x283e54);
+      this.hemiLight.groundColor.set(0x0a0d12);
+      this.hemiLight.intensity = 0.3;
       this.moonMesh.visible = true;
+      if (this.moonHalo) this.moonHalo.visible = true;
+      if (this.signMat) {
+        this.signMat.emissive.set(0xffc268);
+        this.signMat.emissiveIntensity = 1.15;
+      }
+      if (this.blackboardMat) {
+        this.blackboardMat.map = this.textures.blackboardHorror;
+        this.blackboardMat.needsUpdate = true;
+      }
+      if (this.wetRoadMat) {
+        this.wetRoadMat.uniforms.uWetness.value = 0.96;
+        this.wetRoadMat.uniforms.uFogColor.value.set(0x0a1119);
+        this.wetRoadMat.uniforms.uFogDensity.value = 0.032;
+        this.wetRoadMat.uniforms.uSkyReflect.value.set(0x243b4e);
+      }
+      if (this.wetCorridorMat) {
+        this.wetCorridorMat.uniforms.uWetness.value = 0.94;
+        this.wetCorridorMat.uniforms.uFogColor.value.set(0x0a1119);
+        this.wetCorridorMat.uniforms.uFogDensity.value = 0.032;
+        this.wetCorridorMat.uniforms.uSkyReflect.value.set(0x1c2d3a);
+      }
+      this.classroomGodRays.forEach((r) => (r.visible = true));
       this.lampBulbMats.forEach((m) => {
         m.emissive.set(0xaecfb5);
         m.emissiveIntensity = 1.25;
@@ -709,9 +831,10 @@ export class CollegeCampus {
           m.emissiveIntensity = 0;
         }
       });
-      this.pondMat.color.set(0x0d1b1d);
-      this.pondMat.emissive.set(0x173c3c);
-      this.pondMat.emissiveIntensity = 0.48;
+      this.pondMat.uniforms.uDeepColor.value.set(0x040c10);
+      this.pondMat.uniforms.uShallowColor.value.set(0x13383c);
+      this.pondMat.uniforms.uSkyColor.value.set(0x1d343e);
+      this.pondMat.uniforms.uSpecularColor.value.set(0x88d8e6);
     }
 
     this.scene.background = this.fog.color.clone();
@@ -725,6 +848,15 @@ export class CollegeCampus {
     if (this.horrorParticles) {
       this.horrorParticles.visible = mode === 'horror';
     }
+    if (this.rainPoints) {
+      this.rainPoints.visible = mode === 'horror';
+    }
+    this.wetPuddles.forEach((p) => {
+      p.visible = mode !== 'day';
+    });
+    this.lampCones.forEach((c) => {
+      c.visible = mode !== 'day';
+    });
   }
 
   private buildSkyAndLighting(): void {
@@ -760,14 +892,37 @@ export class CollegeCampus {
     this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(95, 24, 16), this.skyMat);
     this.group.add(this.skyDome);
 
-    // Pale moon visible in horror night mode
+    // Large luminous full moon + atmospheric blue-white halo framed behind PIT COLLEGE arch (reference top-left!)
     this.moonMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(3.2, 20, 16),
-      new THREE.MeshBasicMaterial({ color: 0xcfe2ec })
+      new THREE.SphereGeometry(4.4, 24, 18),
+      new THREE.MeshBasicMaterial({ color: 0xecf5ff })
     );
-    this.moonMesh.position.set(-28, 42, -55);
+    this.moonMesh.position.set(1.5, 25.5, -48);
     this.moonMesh.visible = false;
     this.group.add(this.moonMesh);
+
+    const haloCanvas = document.createElement('canvas');
+    haloCanvas.width = 128;
+    haloCanvas.height = 128;
+    const hctx = haloCanvas.getContext('2d')!;
+    const hgrad = hctx.createRadialGradient(64, 64, 8, 64, 64, 62);
+    hgrad.addColorStop(0, 'rgba(215, 236, 255, 0.72)');
+    hgrad.addColorStop(0.35, 'rgba(130, 175, 220, 0.28)');
+    hgrad.addColorStop(1, 'rgba(10, 18, 28, 0)');
+    hctx.fillStyle = hgrad;
+    hctx.fillRect(0, 0, 128, 128);
+    this.moonHalo = new THREE.Mesh(
+      new THREE.PlaneGeometry(26, 26),
+      new THREE.MeshBasicMaterial({
+        map: new THREE.CanvasTexture(haloCanvas),
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    this.moonHalo.position.set(1.5, 25.5, -47.5);
+    this.moonHalo.visible = false;
+    this.group.add(this.moonHalo);
 
     this.hemiLight = new THREE.HemisphereLight(0xbddbff, 0x7c6648, 1.05);
     this.scene.add(this.hemiLight);
@@ -798,9 +953,26 @@ export class CollegeCampus {
     ground.receiveShadow = true;
     this.group.add(ground);
 
-    // Paved courtyard main spine (from gate z=20 to academic block z=-1.5)
+    // Paved courtyard main spine & approach road with AAA Real-Time Wet Reflective Shader (reference top-left!)
+    this.wetRoadMat = createWetReflectiveFloorMaterial({
+      baseColor: 0x262930,
+      puddleColor: 0x0c131b,
+      fogColor: 0xdcc9ab,
+      fogDensity: 0.011,
+      wetness: 0.08,
+      isAsphalt: true,
+      lights: [
+        { pos: new THREE.Vector3(-4.3, 5.4, 19.6), color: new THREE.Color(0xffc978), intensity: 2.2 },
+        { pos: new THREE.Vector3(4.3, 5.4, 19.6), color: new THREE.Color(0xffc978), intensity: 2.2 },
+        { pos: new THREE.Vector3(0, 5.1, 19.6), color: new THREE.Color(0xffd288), intensity: 2.4 },
+        { pos: new THREE.Vector3(-6.4, 2.2, 16.4), color: new THREE.Color(0xffb45c), intensity: 2.6 },
+        { pos: new THREE.Vector3(-5.2, 4.4, 14.2), color: new THREE.Color(0xffcf84), intensity: 1.9 },
+        { pos: new THREE.Vector3(5.2, 4.4, 14.2), color: new THREE.Color(0xffcf84), intensity: 1.9 }
+      ]
+    });
+
     const pavingMat = new THREE.MeshStandardMaterial({ map: this.textures.paving, roughness: 0.88 });
-    const spine = new THREE.Mesh(new THREE.BoxGeometry(9.6, 0.04, 22), pavingMat);
+    const spine = new THREE.Mesh(new THREE.BoxGeometry(9.6, 0.04, 22), this.wetRoadMat);
     spine.position.set(0, 0.0, 9.2);
     spine.receiveShadow = true;
     this.group.add(spine);
@@ -823,11 +995,8 @@ export class CollegeCampus {
     westPath.receiveShadow = true;
     this.group.add(westPath);
 
-    // Outside approach road + bus stop shoulder
-    const road = new THREE.Mesh(
-      new THREE.BoxGeometry(90, 0.03, 9.5),
-      new THREE.MeshStandardMaterial({ map: this.textures.asphalt, roughness: 0.92 })
-    );
+    // Outside approach road + bus stop shoulder (mirror-slick rain asphalt at night!)
+    const road = new THREE.Mesh(new THREE.BoxGeometry(90, 0.03, 9.5), this.wetRoadMat);
     road.position.set(0, -0.02, 24.8);
     road.receiveShadow = true;
     this.group.add(road);
@@ -940,20 +1109,34 @@ export class CollegeCampus {
       this.group.add(globe);
     });
 
-    // Arch beam & college signboard
+    // Arch beam & backlit PIT COLLEGE signboard (reference top-left!)
     const archBeam = new THREE.Mesh(new THREE.BoxGeometry(9.8, 1.1, 0.85), creamMat);
     archBeam.position.set(0, 4.85, 19.6);
     archBeam.castShadow = true;
     this.group.add(archBeam);
 
-    const signMat = new THREE.MeshStandardMaterial({ map: this.textures.collegeSign, roughness: 0.55 });
-    const signFront = new THREE.Mesh(new THREE.BoxGeometry(8.2, 1.65, 0.16), signMat);
+    this.signMat = new THREE.MeshStandardMaterial({
+      map: this.textures.collegeSign,
+      emissiveMap: this.textures.collegeSign,
+      emissive: 0x000000,
+      emissiveIntensity: 0,
+      roughness: 0.45
+    });
+    const signFront = new THREE.Mesh(new THREE.BoxGeometry(8.2, 1.65, 0.16), this.signMat);
     signFront.position.set(0, 5.05, 20.06);
     this.group.add(signFront);
-    const signBack = new THREE.Mesh(new THREE.BoxGeometry(8.2, 1.65, 0.16), signMat);
+    const signBack = new THREE.Mesh(new THREE.BoxGeometry(8.2, 1.65, 0.16), this.signMat);
     signBack.position.set(0, 5.05, 19.14);
     signBack.rotation.y = Math.PI;
     this.group.add(signBack);
+
+    // Pinned notice/missing flyers on the right gate pillar (reference top-left!)
+    const pillarFlyers = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.92, 1.65),
+      new THREE.MeshStandardMaterial({ map: this.textures.pillarPosters, roughness: 0.82 })
+    );
+    pillarFlyers.position.set(4.3, 2.25, 20.19);
+    this.group.add(pillarFlyers);
 
     // Open/lockable wrought-iron gate leaves
     this.gateLeaves = [];
@@ -1184,12 +1367,60 @@ export class CollegeCampus {
     const woodMat = new THREE.MeshStandardMaterial({ map: this.textures.woodDark, roughness: 0.78 });
     const metalMat = new THREE.MeshStandardMaterial({ color: 0x262d34, roughness: 0.5, metalness: 0.5 });
 
-    // Raised veranda plinth (y = 0..0.42) — smooth walkable top!
+    // Raised veranda plinth (y = 0..0.42) + mirror-wet CSE corridor reflective strip (reference mid-left!)
     const plinth = new THREE.Mesh(new THREE.BoxGeometry(34, 0.42, 14.2), tileMat);
     plinth.position.set(0, 0.21, -8.6);
     plinth.receiveShadow = true;
     plinth.castShadow = true;
     this.group.add(plinth);
+
+    this.wetCorridorMat = createWetReflectiveFloorMaterial({
+      baseColor: 0x3b4448,
+      puddleColor: 0x10191e,
+      fogColor: 0xdcc9ab,
+      fogDensity: 0.011,
+      wetness: 0.15,
+      tileScale: 0.8,
+      isAsphalt: false,
+      lights: [
+        { pos: new THREE.Vector3(-9, 4.2, -3.7), color: new THREE.Color(0xd8f0ea), intensity: 2.1 },
+        { pos: new THREE.Vector3(0, 4.2, -3.7), color: new THREE.Color(0xd8f0ea), intensity: 2.1 },
+        { pos: new THREE.Vector3(9, 4.2, -3.7), color: new THREE.Color(0xd8f0ea), intensity: 2.1 },
+        { pos: new THREE.Vector3(15.2, 3.6, -3.7), color: new THREE.Color(0xff2438), intensity: 3.4 },
+        { pos: new THREE.Vector3(-15.2, 3.6, -3.7), color: new THREE.Color(0xd8f0ea), intensity: 1.4 }
+      ]
+    });
+    const wetCorridorStrip = new THREE.Mesh(new THREE.PlaneGeometry(33.6, 3.7), this.wetCorridorMat);
+    wetCorridorStrip.rotation.x = -Math.PI / 2;
+    wetCorridorStrip.position.set(0, 0.428, -3.65);
+    this.group.add(wetCorridorStrip);
+
+    // Classic Indian college institutional TEAL-GREEN lower corridor dado along back verandah wall!
+    const tealDadoMat = new THREE.MeshStandardMaterial({ map: this.textures.dadoTeal, roughness: 0.78 });
+    [-11.6, 11.4].forEach((wx) => {
+      const dadoBand = new THREE.Mesh(new THREE.BoxGeometry(10.85, 1.35, 0.08), tealDadoMat);
+      dadoBand.position.set(wx, 1.09, -5.47);
+      this.group.add(dadoBand);
+    });
+
+    // Blue metal CSE ↔ directional wall plaque (reference mid-left!)
+    const csePlaque = new THREE.Mesh(
+      new THREE.BoxGeometry(0.92, 0.56, 0.05),
+      new THREE.MeshStandardMaterial({ map: this.textures.cseSign, roughness: 0.45, metalness: 0.35 })
+    );
+    csePlaque.position.set(-12.0, 2.5, -1.53);
+    this.group.add(csePlaque);
+
+    // Far-end Crimson Red Emergency Beacon glowing down the wet corridor (reference mid-left!)
+    const redBeacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.14, 10, 10),
+      new THREE.MeshBasicMaterial({ color: 0xff283c })
+    );
+    redBeacon.position.set(15.4, 3.7, -3.7);
+    this.group.add(redBeacon);
+    this.corridorRedLight = new THREE.PointLight(0xff2238, 0, 18, 1.4);
+    this.corridorRedLight.position.set(15.2, 3.55, -3.7);
+    this.group.add(this.corridorRedLight);
     this.collision.addBox('academic_plinth', 0, 0.21, -8.6, 34, 0.42, 14.2, {
       isWalkableTop: true,
       blocksCamera: false,
@@ -1337,12 +1568,32 @@ export class CollegeCampus {
     bbFrame.position.set(-0.2, 2.25, -15.12);
     this.group.add(bbFrame);
 
-    const bbFace = new THREE.Mesh(
-      new THREE.PlaneGeometry(5.4, 1.75),
-      new THREE.MeshStandardMaterial({ map: this.textures.blackboard, roughness: 0.85 })
-    );
+    this.blackboardMat = new THREE.MeshStandardMaterial({
+      map: this.textures.blackboard,
+      roughness: 0.85
+    });
+    const bbFace = new THREE.Mesh(new THREE.PlaneGeometry(5.4, 1.75), this.blackboardMat);
     bbFace.position.set(-0.2, 2.25, -15.05);
     this.group.add(bbFace);
+
+    // Dramatic diagonal volumetric window god-rays slicing across Room 104 desks (reference top-right!)
+    [-12.2, -9.2].forEach((wz) => {
+      const ray = createVolumetricCone(0xffe1a8, 1.9, 6.2, 0.068);
+      ray.position.set(-3.2, 2.25, wz);
+      ray.rotation.z = -0.74;
+      this.group.add(ray);
+      this.classroomGodRays.push(ray);
+    });
+
+    // Scattered chalk/exam papers across Room 104 dusty tile floor (reference top-right!)
+    const sheetMat = new THREE.MeshStandardMaterial({ color: 0xe6dec8, roughness: 0.9, side: THREE.DoubleSide });
+    for (let i = 0; i < 14; i++) {
+      const s = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.36), sheetMat);
+      s.rotation.x = -Math.PI / 2;
+      s.rotation.z = i * 1.1;
+      s.position.set(-4.2 + (i % 5) * 2.1, 0.435, -13.6 + Math.floor(i / 5) * 2.4);
+      this.group.add(s);
+    }
 
     this.addInteractableMarker(-0.2, 3.6, -14.7);
     this.interactables.push({
@@ -1617,14 +1868,16 @@ export class CollegeCampus {
     rim.receiveShadow = true;
     this.group.add(rim);
 
-    // Water surface
-    this.pondMat = new THREE.MeshStandardMaterial({
-      map: this.textures.water,
-      color: 0x3a6a66,
-      roughness: 0.18,
-      metalness: 0.35
+    // Animated GLSL Fresnel Water Surface (interactive ripples + ritual distortion)
+    this.pondMat = createRealisticWaterMaterial({
+      deepColor: 0x16383a,
+      shallowColor: 0x3b7670,
+      skyColor: 0x9bc4e6,
+      specularColor: 0xfff1cc,
+      opacity: 0.94,
+      waveScale: 1.05
     });
-    const water = new THREE.Mesh(new THREE.CircleGeometry(5.95, 28), this.pondMat);
+    const water = new THREE.Mesh(new THREE.CircleGeometry(5.95, 48), this.pondMat);
     water.rotation.x = -Math.PI / 2;
     water.position.set(px, 0.31, pz);
     this.group.add(water);
@@ -1650,6 +1903,74 @@ export class CollegeCampus {
       onInteract
     };
     this.interactables.push(this.pondInteract);
+  }
+
+  private buildCampusRealismDetails(): void {
+    // Glossy rain-soaked courtyard puddles (visible at Dusk & Horror Night for wet reflections!)
+    [
+      [-3.5, 11.2, 2.2, 1.4],
+      [4.8, 7.6, 1.9, 1.2],
+      [-9.2, 5.4, 2.6, 1.7],
+      [2.2, 16.5, 2.4, 1.5],
+      [-12.8, 3.8, 2.1, 1.6]
+    ].forEach(([x, z, rx, rz]) => {
+      const puddle = createWetPuddle(rx, rz, 0x0f1d24);
+      puddle.position.set(x, 0.03, z);
+      puddle.visible = false;
+      this.group.add(puddle);
+      this.wetPuddles.push(puddle);
+    });
+
+    // Soft volumetric light shafts beneath courtyard lamps & verandah
+    [
+      [-10.5, 3.6, 10.5],
+      [10.5, 3.6, 10.5],
+      [-6.0, 2.7, -3.5],
+      [6.0, 2.7, -3.5]
+    ].forEach(([lx, ly, lz]) => {
+      const cone = createVolumetricCone(0xb8dfc8, 2.5, 5.2, 0.06);
+      cone.position.set(lx, ly - 1.5, lz);
+      cone.visible = false;
+      this.group.add(cone);
+      this.lampCones.push(cone);
+    });
+
+    // Verandah fluorescent tube fixtures, conduit pipes & electrical switchboard
+    [-6.0, 0, 6.0].forEach((fx) => {
+      const fix = createFluorescentFixture(0xdfeee8, 0.9);
+      fix.position.set(fx, 4.18, -3.6);
+      this.group.add(fix);
+    });
+    const pipeRun = createOverheadPipeRun(22, 0x4b4642);
+    pipeRun.position.set(0, 4.02, -5.2);
+    this.group.add(pipeRun);
+
+    const sb = createSwitchboardProp();
+    sb.position.set(-4.1, 1.9, -5.25);
+    this.group.add(sb);
+
+    // Subtle atmospheric night rain streaks during Horror Night
+    const rainCount = 420;
+    const pts = new Float32Array(rainCount * 3);
+    for (let i = 0; i < rainCount; i++) {
+      pts[i * 3] = (Math.random() - 0.5) * 52;
+      pts[i * 3 + 1] = Math.random() * 13.5;
+      pts[i * 3 + 2] = (Math.random() - 0.5) * 48;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+    this.rainPoints = new THREE.Points(
+      geo,
+      new THREE.PointsMaterial({
+        color: 0x9ec4d6,
+        size: 0.09,
+        transparent: true,
+        opacity: 0.42,
+        depthWrite: false
+      })
+    );
+    this.rainPoints.visible = false;
+    this.group.add(this.rainPoints);
   }
 
   private buildTrees(): void {

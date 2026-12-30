@@ -1,4 +1,5 @@
 import { BOSS_DEFINITIONS, BOSS_ORDER } from '../data/bossData';
+import { NIGHTMARE_DOORS } from '../data/nightmareData';
 import type {
   AbilityState,
   AtmosphereMode,
@@ -11,10 +12,13 @@ import type {
   GraphicsQuality,
   Interactable,
   InventoryItem,
+  NightmareBossId,
   ObjectiveData,
   PlayerStats,
-  SceneId
+  SceneId,
+  ShadowQuality
 } from '../types';
+import { settingsForQualityPreset } from '../core/SettingsManager';
 
 export interface UIActions {
   onNewGame: () => void;
@@ -24,7 +28,17 @@ export interface UIActions {
   onReturnToMenu: () => void;
   onRetryCheckpoint: () => void;
   onSelectBoss: (bossId: BossId) => void;
+  onSelectNightmare: (target: 'hub' | NightmareBossId) => void;
   onStartFinale: (scene: 'dimension' | 'hospital') => void;
+  onClockPuzzleSolved: () => void;
+  onClockPuzzleTick: () => void;
+  onKeypadPuzzleSolved: () => void;
+  onCircuitPuzzleSolved: () => void;
+  onStagePuzzleSolved: () => void;
+  onMemoryPuzzleSolved: () => void;
+  onAdminPuzzleSolved: () => void;
+  onFinalTruthSolved: () => void;
+  onFinalChoiceSelected: (choice: 'truth' | 'aria') => void;
   onSettingsChange: (patch: Partial<GameSettings>) => void;
   onAdvanceDialogue: () => void;
   onUiClick: () => void;
@@ -37,9 +51,29 @@ export class UIManager {
   private readonly damageFlashEl: HTMLElement | null;
   private readonly hideOverlayEl: HTMLElement | null;
   private readonly actions: UIActions;
-  private subModal: 'none' | 'settings' | 'controls' | 'inventory' | 'bosses' = 'none';
+  private subModal: 'none' | 'settings' | 'controls' | 'inventory' | 'bosses' | 'clock_puzzle' | 'keypad_puzzle' | 'circuit_puzzle' | 'stage_puzzle' | 'memory_puzzle' | 'admin_puzzle' | 'final_truth_puzzle' | 'final_choice' = 'none';
   private toastTimer: number | null = null;
   private bossesDefeated = new Set<BossId>();
+  private nightmareDefeated = new Set<NightmareBossId>();
+  private clockHour = 12;
+  private clockMinute = 0;
+  private clockFeedback = '';
+  private keypadCode = '';
+  private keypadFeedback = '';
+  private circuitNodes: boolean[] = [false, true, false, false];
+  private stageLights: number[] = [3, 3, 3]; // 0=RED, 1=GOLD, 2=VIOLET, 3=BLUE
+  private stageFeedback = '';
+  private memSelected = new Set<number>();
+  private memFeedback = '';
+  private adminNameIdx = 0;
+  private adminRollIdx = 0;
+  private adminPassIdx = 0;
+  private adminFeedback = '';
+  private truthPondIdx = 0;
+  private truthNameIdx = 0;
+  private truthWaitIdx = 0;
+  private truthFeedback = '';
+  private attendanceEnding = false;
 
   private mode: GameMode = 'menu';
   private sceneId: SceneId = 'campus';
@@ -105,6 +139,73 @@ export class UIManager {
   public setBossesDefeated(list: BossId[]): void {
     this.bossesDefeated = new Set(list);
     if (this.subModal === 'bosses') this.render();
+  }
+
+  public setNightmareDefeated(list: NightmareBossId[]): void {
+    this.nightmareDefeated = new Set(list);
+    if (this.subModal === 'bosses') this.render();
+  }
+
+  public openClockPuzzle(): void {
+    this.clockHour = 12;
+    this.clockMinute = 0;
+    this.clockFeedback = '';
+    this.subModal = 'clock_puzzle';
+    this.render();
+  }
+
+  public openKeypadPuzzle(): void {
+    this.keypadCode = '';
+    this.keypadFeedback = '';
+    this.subModal = 'keypad_puzzle';
+    this.render();
+  }
+
+  public openCircuitPuzzle(): void {
+    this.circuitNodes = [false, true, false, false];
+    this.subModal = 'circuit_puzzle';
+    this.render();
+  }
+
+  public openStagePuzzle(): void {
+    this.stageLights = [3, 3, 3];
+    this.stageFeedback = '';
+    this.subModal = 'stage_puzzle';
+    this.render();
+  }
+
+  public openMemoryPuzzle(): void {
+    this.memSelected.clear();
+    this.memFeedback = '';
+    this.subModal = 'memory_puzzle';
+    this.render();
+  }
+
+  public openAdminPuzzle(): void {
+    this.adminNameIdx = 0;
+    this.adminRollIdx = 0;
+    this.adminPassIdx = 0;
+    this.adminFeedback = '';
+    this.subModal = 'admin_puzzle';
+    this.render();
+  }
+
+  public openFinalTruthPuzzle(): void {
+    this.truthPondIdx = 0;
+    this.truthNameIdx = 0;
+    this.truthWaitIdx = 0;
+    this.truthFeedback = '';
+    this.subModal = 'final_truth_puzzle';
+    this.render();
+  }
+
+  public openFinalChoiceModal(): void {
+    this.subModal = 'final_choice';
+    this.render();
+  }
+
+  public setAttendanceEnding(active: boolean): void {
+    this.attendanceEnding = active;
   }
 
   public setHasSave(hasSave: boolean): void {
@@ -257,6 +358,30 @@ export class UIManager {
     } else if (this.sceneId === 'hospital') {
       this.atmospherePill.textContent = 'Ward 04 • Morning Hospital';
       this.atmospherePill.classList.remove('horror');
+    } else if (this.sceneId === 'nightmare_hub') {
+      this.atmospherePill.textContent = 'Beneath the Pond • Seven Doors';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'exam_block') {
+      this.atmospherePill.textContent = 'Door I • Abandoned Exam Block';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'hostel_block') {
+      this.atmospherePill.textContent = 'Door II • Abandoned Hostel';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'flooded_lab') {
+      this.atmospherePill.textContent = 'Door III • Flooded Science Lab';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'theatre_workshop') {
+      this.atmospherePill.textContent = 'Door IV • Abandoned Theatre';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'infinite_library') {
+      this.atmospherePill.textContent = 'Door V • Infinite Library';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'admin_tower') {
+      this.atmospherePill.textContent = 'Door VI • Buried Admin Tower';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'final_nightmare') {
+      this.atmospherePill.textContent = 'Door VII • The Final Nightmare';
+      this.atmospherePill.classList.add('horror');
     } else {
       this.atmospherePill.textContent =
         this.atmosphere === 'day'
@@ -295,6 +420,22 @@ export class UIManager {
       this.renderInventoryModal();
     } else if (this.subModal === 'bosses') {
       this.renderBossSelectModal();
+    } else if (this.subModal === 'clock_puzzle') {
+      this.renderClockPuzzleModal();
+    } else if (this.subModal === 'keypad_puzzle') {
+      this.renderKeypadPuzzleModal();
+    } else if (this.subModal === 'circuit_puzzle') {
+      this.renderCircuitPuzzleModal();
+    } else if (this.subModal === 'stage_puzzle') {
+      this.renderStagePuzzleModal();
+    } else if (this.subModal === 'memory_puzzle') {
+      this.renderMemoryPuzzleModal();
+    } else if (this.subModal === 'admin_puzzle') {
+      this.renderAdminPuzzleModal();
+    } else if (this.subModal === 'final_truth_puzzle') {
+      this.renderFinalTruthPuzzleModal();
+    } else if (this.subModal === 'final_choice') {
+      this.renderFinalChoiceModal();
     }
   }
 
@@ -307,10 +448,11 @@ export class UIManager {
     this.bossHudEl.style.display = 'block';
     const pct = Math.max(0, Math.min(100, (state.hp / state.maxHp) * 100));
     const status = state.stunned ? 'STUNNED!' : state.exposed ? 'EXPOSED (1.85× DMG)' : state.title;
+    const phaseRoman = state.phase === 4 ? 'IV' : state.phase === 3 ? 'III' : state.phase === 2 ? 'II' : 'I';
     this.bossHudEl.innerHTML = `
       <div class="boss-hud-top">
         <span class="boss-name">${this.escape(state.name)}</span>
-        <span class="boss-meta">Boss ${state.index + 1}/${state.total} • Phase ${state.phase === 2 ? 'II' : 'I'}</span>
+        <span class="boss-meta">Boss ${state.index + 1}/${state.total} • Phase ${phaseRoman}</span>
       </div>
       <div class="boss-hp-track">
         <div class="boss-hp-fill" style="width:${pct}%;background:linear-gradient(90deg,${state.accentHex},#ffffffcc);"></div>
@@ -365,8 +507,8 @@ export class UIManager {
         </div>
       </div>
       <div class="menu-footer">
-        <span class="phase-badge">v1.0 • Complete Edition</span>
-        <span>WASD Move • Space Jump • [1-4] Abilities • M Mute • E Interact</span>
+        <span class="phase-badge">The Seven Nightmares • Complete (All 7 Bosses)</span>
+        <span>WASD Move • C Crouch • [1-4] Abilities • M Mute • E Interact</span>
       </div>
     `;
 
@@ -588,16 +730,54 @@ export class UIManager {
     const backdrop = document.createElement('div');
     backdrop.className = 'overlay-backdrop';
     backdrop.innerHTML = `
-      <div class="panel">
-        <h2>SETTINGS</h2>
+      <div class="panel" style="width:min(540px,95vw);max-height:88vh;overflow-y:auto;">
+        <h2>GRAPHICS &amp; SETTINGS</h2>
         <div class="setting-row">
-          <label for="opt-quality">Graphics Quality</label>
+          <label for="opt-quality">Graphics Preset</label>
           <select id="opt-quality">
             <option value="low" ${this.settings.quality === 'low' ? 'selected' : ''}>Low (Fastest)</option>
             <option value="medium" ${this.settings.quality === 'medium' ? 'selected' : ''}>Medium</option>
-            <option value="high" ${this.settings.quality === 'high' ? 'selected' : ''}>High (RTX 3050 Recommended)</option>
-            <option value="ultra" ${this.settings.quality === 'ultra' ? 'selected' : ''}>Ultra</option>
+            <option value="high" ${this.settings.quality === 'high' ? 'selected' : ''}>High (RTX 3050 1080p Recommended)</option>
+            <option value="ultra" ${this.settings.quality === 'ultra' ? 'selected' : ''}>Ultra (Max Realism)</option>
           </select>
+        </div>
+        <div class="setting-row">
+          <label for="opt-scale">Render Scale (<span id="opt-scale-val">${Math.round(this.settings.renderScale * 100)}%</span>)</label>
+          <input id="opt-scale" type="range" min="0.6" max="1.25" step="0.05" value="${this.settings.renderScale}" />
+        </div>
+        <div class="setting-row">
+          <label for="opt-shadows">Shadow Quality</label>
+          <select id="opt-shadows">
+            <option value="off" ${this.settings.shadowQuality === 'off' ? 'selected' : ''}>Off</option>
+            <option value="low" ${this.settings.shadowQuality === 'low' ? 'selected' : ''}>Low (512)</option>
+            <option value="medium" ${this.settings.shadowQuality === 'medium' ? 'selected' : ''}>Medium (1024)</option>
+            <option value="high" ${this.settings.shadowQuality === 'high' ? 'selected' : ''}>High (2048 + Flashlight Shadows)</option>
+            <option value="ultra" ${this.settings.shadowQuality === 'ultra' ? 'selected' : ''}>Ultra (2048 Soft PCF)</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="opt-post">Cinematic Post-Processing (Grading, Grain, Vignette)</label>
+          <input id="opt-post" type="checkbox" ${this.settings.postProcessing ? 'checked' : ''} />
+        </div>
+        <div class="setting-row">
+          <label for="opt-bloom">Bloom Glow</label>
+          <input id="opt-bloom" type="checkbox" ${this.settings.bloom ? 'checked' : ''} />
+        </div>
+        <div class="setting-row">
+          <label for="opt-fog">Atmosphere &amp; Fog Quality</label>
+          <select id="opt-fog">
+            <option value="low" ${this.settings.fogQuality === 'low' ? 'selected' : ''}>Low</option>
+            <option value="medium" ${this.settings.fogQuality === 'medium' ? 'selected' : ''}>Medium</option>
+            <option value="high" ${this.settings.fogQuality === 'high' ? 'selected' : ''}>High (Volumetric)</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <label for="opt-dist">View Distance (<span id="opt-dist-val">${Math.round(this.settings.viewDistance)}m</span>)</label>
+          <input id="opt-dist" type="range" min="75" max="180" step="15" value="${this.settings.viewDistance}" />
+        </div>
+        <div class="setting-row">
+          <label for="opt-motion">Cinematic Camera Motion (Head-Bob &amp; Sway)</label>
+          <input id="opt-motion" type="checkbox" ${this.settings.cameraMotion ? 'checked' : ''} />
         </div>
         <div class="setting-row">
           <label for="opt-volume">Master Volume (<span id="opt-volume-val">${Math.round(this.settings.volume * 100)}%</span>)</label>
@@ -623,7 +803,37 @@ export class UIManager {
 
     backdrop.querySelector('#opt-quality')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value as GraphicsQuality;
-      this.actions.onSettingsChange({ quality: val });
+      this.actions.onSettingsChange(settingsForQualityPreset(val));
+      this.render();
+    });
+    backdrop.querySelector('#opt-scale')?.addEventListener('input', (e) => {
+      const val = parseFloat((e.target as HTMLInputElement).value);
+      const span = backdrop.querySelector('#opt-scale-val');
+      if (span) span.textContent = `${Math.round(val * 100)}%`;
+      this.actions.onSettingsChange({ renderScale: val });
+    });
+    backdrop.querySelector('#opt-shadows')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as ShadowQuality;
+      this.actions.onSettingsChange({ shadowQuality: val });
+    });
+    backdrop.querySelector('#opt-post')?.addEventListener('change', (e) => {
+      this.actions.onSettingsChange({ postProcessing: (e.target as HTMLInputElement).checked });
+    });
+    backdrop.querySelector('#opt-bloom')?.addEventListener('change', (e) => {
+      this.actions.onSettingsChange({ bloom: (e.target as HTMLInputElement).checked });
+    });
+    backdrop.querySelector('#opt-fog')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as 'low' | 'medium' | 'high';
+      this.actions.onSettingsChange({ fogQuality: val });
+    });
+    backdrop.querySelector('#opt-dist')?.addEventListener('input', (e) => {
+      const val = parseFloat((e.target as HTMLInputElement).value);
+      const span = backdrop.querySelector('#opt-dist-val');
+      if (span) span.textContent = `${Math.round(val)}m`;
+      this.actions.onSettingsChange({ viewDistance: val });
+    });
+    backdrop.querySelector('#opt-motion')?.addEventListener('change', (e) => {
+      this.actions.onSettingsChange({ cameraMotion: (e.target as HTMLInputElement).checked });
     });
     backdrop.querySelector('#opt-volume')?.addEventListener('input', (e) => {
       const val = parseFloat((e.target as HTMLInputElement).value);
@@ -723,14 +933,35 @@ export class UIManager {
       `;
     }).join('');
 
+    const nightmareHtml = NIGHTMARE_DOORS.map((d) => {
+      const done = this.nightmareDefeated.has(d.id);
+      const tag = done
+        ? `<span class="boss-defeated-tag">Cleared</span>`
+        : d.implemented
+          ? `<span style="color:${d.accentHex};font-size:0.72rem;">PLAY (${d.difficulty})</span>`
+          : `<span style="color:var(--text-muted);font-size:0.7rem;">NEXT</span>`;
+      return `
+        <button class="boss-select-btn" data-nightmare="${d.id}" ${d.implemented ? '' : 'disabled style="opacity:0.45;cursor:not-allowed;"'}>
+          <span>Door ${d.numeral}: ${this.escape(d.bossName)} <span style="font-weight:400;color:var(--text-muted);font-size:0.74rem;">— ${this.escape(d.location)}</span></span>
+          ${tag}
+        </button>
+      `;
+    }).join('');
+
     backdrop.innerHTML = `
-      <div class="panel" style="width:min(540px,94vw);">
-        <h2>AUDITORIUM & FINAL CHAPTERS</h2>
+      <div class="panel" style="width:min(580px,95vw);">
+        <h2>THE SEVEN NIGHTMARES & CHAPTERS</h2>
         <div class="boss-select-grid">
+          <button class="boss-select-btn" data-nightmare="hub" style="border-color:rgba(114,230,255,0.55);">
+            <span>Sanctum of Seven Doors <span style="font-weight:400;color:var(--text-muted);font-size:0.76rem;">— Hidden World Beneath the Pond</span></span>
+            <span style="color:#72e6ff;font-size:0.72rem;">ENTER HUB</span>
+          </button>
+          ${nightmareHtml}
+          <div style="font-size:0.7rem;letter-spacing:0.14em;text-transform:uppercase;color:var(--text-muted);margin:8px 0 2px;">Classic Auditorium & Finale Chapters</div>
           ${buttonsHtml}
           <button class="boss-select-btn" data-finale="dimension" style="border-color:rgba(168,128,255,0.5);">
             <span>Other Dimension <span style="font-weight:400;color:var(--text-muted);font-size:0.76rem;">— Reclaim Memories & Aria’s Truth</span></span>
-            <span style="color:#c9a6ff;font-size:0.72rem;">PHASE 6</span>
+            <span style="color:#c9a6ff;font-size:0.72rem;">FINALE</span>
           </button>
           <button class="boss-select-btn" data-finale="hospital" style="border-color:rgba(140,220,255,0.5);">
             <span>Hospital Finale <span style="font-weight:400;color:var(--text-muted);font-size:0.76rem;">— Wake Up & HOD’s Final Smile</span></span>
@@ -742,6 +973,15 @@ export class UIManager {
         </div>
       </div>
     `;
+
+    backdrop.querySelectorAll('[data-nightmare]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-nightmare') as 'hub' | NightmareBossId;
+        this.actions.onUiClick();
+        this.subModal = 'none';
+        this.actions.onSelectNightmare(target);
+      });
+    });
 
     backdrop.querySelectorAll('[data-boss]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -768,30 +1008,562 @@ export class UIManager {
     this.root.appendChild(backdrop);
   }
 
+  private renderClockPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const hh = String(this.clockHour).padStart(2, '0');
+    const mm = String(this.clockMinute).padStart(2, '0');
+    backdrop.innerHTML = `
+      <div class="panel">
+        <h2>MASTER HALL CLOCK</h2>
+        <p style="color:var(--text-muted);font-size:0.86rem;line-height:1.5;">
+          Align the clock hands to the exact examination halt time frozen across the block to unlock the Invigilator’s Safe.
+        </p>
+        <div class="clock-puzzle-display">${hh} : ${mm}</div>
+        <div class="clock-controls">
+          <div class="clock-col">
+            <span class="clock-col-label">Hours</span>
+            <div class="clock-btn-row">
+              <button class="clock-btn" data-dh="-1">-1</button>
+              <button class="clock-btn" data-dh="1">+1</button>
+            </div>
+          </div>
+          <div class="clock-col">
+            <span class="clock-col-label">Minutes</span>
+            <div class="clock-btn-row">
+              <button class="clock-btn" data-dm="-5">-5</button>
+              <button class="clock-btn" data-dm="-1">-1</button>
+              <button class="clock-btn" data-dm="1">+1</button>
+              <button class="clock-btn" data-dm="5">+5</button>
+            </div>
+          </div>
+        </div>
+        <div class="clock-feedback">${this.escape(this.clockFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+          <button class="btn btn-primary" data-action="submit" style="text-align:center;">Set Clock</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelectorAll('[data-dh]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const delta = parseInt(b.getAttribute('data-dh') || '0', 10);
+        this.clockHour = ((this.clockHour - 1 + delta + 12) % 12) + 1;
+        this.clockFeedback = '';
+        this.actions.onClockPuzzleTick();
+        this.render();
+      });
+    });
+    backdrop.querySelectorAll('[data-dm]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const delta = parseInt(b.getAttribute('data-dm') || '0', 10);
+        this.clockMinute = (this.clockMinute + delta + 60) % 60;
+        this.clockFeedback = '';
+        this.actions.onClockPuzzleTick();
+        this.render();
+      });
+    });
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (this.clockHour === 3 && this.clockMinute === 17) {
+        this.subModal = 'none';
+        this.actions.onClockPuzzleSolved();
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.clockFeedback = 'The gears grind and refuse to turn. Check the stopped clocks & exam board (HH:MM).';
+        this.render();
+      }
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderKeypadPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const display = this.keypadCode.padEnd(3, '_').split('').join(' ');
+    const digits = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', 'OK'];
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(380px,92vw);">
+        <h2>HOSTEL SECURITY CONSOLE</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.45;">
+          Enter the 3-digit cursed room number to disable Wing B’s security system and expose the Warden’s hidden records.
+        </p>
+        <div class="clock-puzzle-display" style="font-size:2.4rem;">${display}</div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+          ${digits.map((d) => `<button class="clock-btn" data-key="${d}" style="padding:12px;font-size:1rem;">${d}</button>`).join('')}
+        </div>
+        <div class="clock-feedback">${this.escape(this.keypadFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelectorAll('[data-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.getAttribute('data-key') || '';
+        this.actions.onClockPuzzleTick();
+        if (k === 'C') {
+          this.keypadCode = '';
+          this.keypadFeedback = '';
+          this.render();
+        } else if (k === 'OK') {
+          if (this.keypadCode === '104') {
+            this.subModal = 'none';
+            this.actions.onKeypadPuzzleSolved();
+          } else {
+            this.keypadFeedback = 'ACCESS DENIED. Rescue the student in Room 102 for the cursed room number.';
+            this.keypadCode = '';
+            this.render();
+          }
+        } else if (this.keypadCode.length < 3) {
+          this.keypadCode += k;
+          this.keypadFeedback = '';
+          this.render();
+        }
+      });
+    });
+
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderCircuitPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const switchesHtml = this.circuitNodes
+      .map(
+        (on, i) => `
+          <button class="clock-btn" data-sw="${i}" style="padding:16px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;border-color:${on ? '#4ef29c' : 'rgba(240,100,90,0.55)'};color:${on ? '#7affb8' : '#ff988c'};background:${on ? 'rgba(20,58,42,0.85)' : 'rgba(44,20,22,0.85)'};">
+            <span style="font-size:0.7rem;letter-spacing:0.12em;">CONDUIT ${i + 1}</span>
+            <span style="font-size:1.1rem;font-weight:800;">${on ? 'ON' : 'OFF'}</span>
+          </button>
+        `
+      )
+      .join('');
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(460px,94vw);">
+        <h2>LAB ELECTRICAL CIRCUIT</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.5;margin-bottom:16px;">
+          Each switch toggles itself and its neighboring conduits. Energize all <strong>4 conduits ON (GREEN)</strong> to restore lab power and unlock the Experiment Machine.
+        </p>
+        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;">
+          ${switchesHtml}
+        </div>
+        <div class="panel-actions">
+          <button class="btn" data-action="reset" style="text-align:center;">Reset</button>
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelectorAll('[data-sw]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.getAttribute('data-sw') || '0', 10);
+        this.actions.onClockPuzzleTick();
+        if (idx > 0) this.circuitNodes[idx - 1] = !this.circuitNodes[idx - 1];
+        this.circuitNodes[idx] = !this.circuitNodes[idx];
+        if (idx < 3) this.circuitNodes[idx + 1] = !this.circuitNodes[idx + 1];
+
+        if (this.circuitNodes.every(Boolean)) {
+          this.subModal = 'none';
+          this.actions.onCircuitPuzzleSolved();
+        } else {
+          this.render();
+        }
+      });
+    });
+
+    backdrop.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.circuitNodes = [false, true, false, false];
+      this.render();
+    });
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderStagePuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const names = ['RED', 'GOLD', 'VIOLET', 'BLUE'];
+    const colors = ['#ff5a68', '#f2c26b', '#b388ff', '#5be3f0'];
+
+    const cols = this.stageLights
+      .map(
+        (cIdx, i) => `
+          <button class="clock-btn" data-sl="${i}" style="padding:18px 10px;display:flex;flex-direction:column;align-items:center;gap:8px;border-color:${colors[cIdx]};color:${colors[cIdx]};">
+            <span style="font-size:0.7rem;letter-spacing:0.12em;color:var(--text-muted);">SPOTLIGHT ${i + 1}</span>
+            <span style="font-size:1.05rem;font-weight:800;">${names[cIdx]}</span>
+          </button>
+        `
+      )
+      .join('');
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(460px,94vw);">
+        <h2>STAGE CONTROL BOARD</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.5;margin-bottom:16px;">
+          Cycle the 3 stage spotlight levers to match the true cue sequence and drop the main curtain.
+        </p>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+          ${cols}
+        </div>
+        <div class="clock-feedback">${this.escape(this.stageFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+          <button class="btn btn-primary" data-action="submit" style="text-align:center;">Raise Curtain</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelectorAll('[data-sl]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = parseInt(btn.getAttribute('data-sl') || '0', 10);
+        this.actions.onClockPuzzleTick();
+        this.stageLights[idx] = (this.stageLights[idx] + 1) % 4;
+        this.stageFeedback = '';
+        this.render();
+      });
+    });
+
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (this.stageLights[0] === 0 && this.stageLights[1] === 1 && this.stageLights[2] === 2) {
+        this.subModal = 'none';
+        this.actions.onStagePuzzleSolved();
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.stageFeedback = 'Incorrect lighting cue. Speak with the glowing real Kunal memory on stage!';
+        this.render();
+      }
+    });
+
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderMemoryPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const cards = [
+      { id: 0, text: 'Morning Route 14B bus commute with Kunal & Ishan', real: true },
+      { id: 1, text: 'Dev never attended this engineering college', real: false },
+      { id: 2, text: 'Headlights cutting through rain outside the college gate', real: true },
+      { id: 3, text: 'Shetal warning Dev not to stay past 6:30 PM in the canteen', real: true },
+      { id: 4, text: 'Aria was only a hostel security recording', real: false }
+    ];
+
+    const listHtml = cards
+      .map((c) => {
+        const sel = this.memSelected.has(c.id);
+        return `
+          <button class="boss-select-btn" data-mem="${c.id}" style="border-color:${sel ? '#5be3f0' : 'var(--border-subtle)'};background:${sel ? 'rgba(40,95,120,0.45)' : 'rgba(22,26,36,0.85)'};text-align:left;">
+            <span>${this.escape(c.text)}</span>
+            <span style="color:${sel ? '#7ae2ff' : 'var(--text-muted)'};font-size:0.72rem;">${sel ? 'SELECTED' : 'SELECT'}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(540px,94vw);">
+        <h2>RECONSTRUCT TRUE MEMORIES</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.5;margin-bottom:14px;">
+          Select the <strong>3 genuine memories</strong> from Dev’s real life (reject the implanted lies!) to expose The Memory Eater.
+        </p>
+        <div class="boss-select-grid">${listHtml}</div>
+        <div class="clock-feedback">${this.escape(this.memFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+          <button class="btn btn-primary" data-action="submit" style="text-align:center;">Reconstruct</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelectorAll('[data-mem]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = parseInt(btn.getAttribute('data-mem') || '0', 10);
+        this.actions.onClockPuzzleTick();
+        if (this.memSelected.has(id)) this.memSelected.delete(id);
+        else if (this.memSelected.size < 3) this.memSelected.add(id);
+        this.memFeedback = '';
+        this.render();
+      });
+    });
+
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (
+        this.memSelected.size === 3 &&
+        this.memSelected.has(0) &&
+        this.memSelected.has(2) &&
+        this.memSelected.has(3)
+      ) {
+        this.subModal = 'none';
+        this.actions.onMemoryPuzzleSolved();
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.memFeedback = 'One of those is an implanted lie! Select the 3 true memories you recovered.';
+        this.render();
+      }
+    });
+
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderAdminPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const names = ['KUNAL', 'DEV', 'ISHAN', 'ARIA'];
+    const rolls = ['014', '047', '104', '317'];
+    const passes = ['CURFEW', 'ATTENDANCE', 'MNEMOSYNE', 'PUPPET'];
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(520px,94vw);">
+        <h2>EXECUTIVE IDENTITY &amp; PASSWORD TERMINAL</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.5;margin-bottom:16px;">
+          Match the <strong>Subject Name</strong>, <strong>File Number</strong>, and <strong>Project Password</strong> recovered from the 3 Confidential Files to override the Headmaster’s office security.
+        </p>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+          <button class="clock-btn" data-fld="name" style="padding:16px 8px;display:flex;flex-direction:column;align-items:center;gap:8px;border-color:#e09a43;color:#f5c878;">
+            <span style="font-size:0.68rem;letter-spacing:0.12em;color:var(--text-muted);">SUBJECT NAME</span>
+            <span style="font-size:1.05rem;font-weight:800;">${names[this.adminNameIdx]}</span>
+          </button>
+          <button class="clock-btn" data-fld="roll" style="padding:16px 8px;display:flex;flex-direction:column;align-items:center;gap:8px;border-color:#e09a43;color:#f5c878;">
+            <span style="font-size:0.68rem;letter-spacing:0.12em;color:var(--text-muted);">FILE NUMBER</span>
+            <span style="font-size:1.05rem;font-weight:800;">#${rolls[this.adminRollIdx]}</span>
+          </button>
+          <button class="clock-btn" data-fld="pass" style="padding:16px 8px;display:flex;flex-direction:column;align-items:center;gap:8px;border-color:#e09a43;color:#f5c878;">
+            <span style="font-size:0.68rem;letter-spacing:0.12em;color:var(--text-muted);">PASSWORD</span>
+            <span style="font-size:0.95rem;font-weight:800;">${passes[this.adminPassIdx]}</span>
+          </button>
+        </div>
+        <div class="clock-feedback">${this.escape(this.adminFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn" data-action="cancel" style="text-align:center;">Cancel</button>
+          <button class="btn btn-primary" data-action="submit" style="text-align:center;">Override Security</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelector('[data-fld="name"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.adminNameIdx = (this.adminNameIdx + 1) % names.length;
+      this.adminFeedback = '';
+      this.render();
+    });
+    backdrop.querySelector('[data-fld="roll"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.adminRollIdx = (this.adminRollIdx + 1) % rolls.length;
+      this.adminFeedback = '';
+      this.render();
+    });
+    backdrop.querySelector('[data-fld="pass"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.adminPassIdx = (this.adminPassIdx + 1) % passes.length;
+      this.adminFeedback = '';
+      this.render();
+    });
+
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (this.adminNameIdx === 1 && this.adminRollIdx === 1 && this.adminPassIdx === 2) {
+        this.subModal = 'none';
+        this.actions.onAdminPuzzleSolved();
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.adminFeedback = 'AUTHENTICATION FAILED. Check the 3 Confidential Files in your Backpack [I]!';
+        this.render();
+      }
+    });
+
+    backdrop.querySelector('[data-action="cancel"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderFinalTruthPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    const ponds = ['AN ESCAPE', 'THE BEGINNING OF THE CYCLE', 'A BROKEN DRAIN'];
+    const names = ['DEV SHARMA', 'RAGHAV SEN (047)', 'UNKNOWN'];
+    const waiters = ['THE HEADMASTER', 'DEV’S REFLECTION', 'THE GATEKEEPER'];
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(560px,95vw);">
+        <h2>PHASE III — THE FINAL MEMORY TRUTH</h2>
+        <p style="color:var(--text-muted);font-size:0.84rem;line-height:1.5;margin-bottom:16px;">
+          Unite the three truths you uncovered across all seven nightmares to shatter the Reflection’s final barrier!
+        </p>
+        <div style="display:grid;grid-template-columns:1fr;gap:10px;">
+          <button class="clock-btn" data-tr="pond" style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;border-color:#5be3f0;color:#c9f6ff;">
+            <span style="font-size:0.72rem;letter-spacing:0.1em;color:var(--text-muted);">WHAT WAS THE POND RITUAL?</span>
+            <span style="font-weight:800;">${ponds[this.truthPondIdx]}</span>
+          </button>
+          <button class="clock-btn" data-tr="name" style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;border-color:#5be3f0;color:#c9f6ff;">
+            <span style="font-size:0.72rem;letter-spacing:0.1em;color:var(--text-muted);">THE ERASED NAME ON YOUR FILE</span>
+            <span style="font-weight:800;">${names[this.truthNameIdx]}</span>
+          </button>
+          <button class="clock-btn" data-tr="wait" style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;border-color:#5be3f0;color:#c9f6ff;">
+            <span style="font-size:0.72rem;letter-spacing:0.1em;color:var(--text-muted);">WHO WAS WAITING AT THE END?</span>
+            <span style="font-weight:800;">${waiters[this.truthWaitIdx]}</span>
+          </button>
+        </div>
+        <div class="clock-feedback">${this.escape(this.truthFeedback)}</div>
+        <div class="panel-actions">
+          <button class="btn btn-primary" data-action="submit" style="text-align:center;min-width:180px;">SPEAK THE TRUTH</button>
+        </div>
+      </div>
+    `;
+
+    backdrop.querySelector('[data-tr="pond"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.truthPondIdx = (this.truthPondIdx + 1) % ponds.length;
+      this.truthFeedback = '';
+      this.render();
+    });
+    backdrop.querySelector('[data-tr="name"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.truthNameIdx = (this.truthNameIdx + 1) % names.length;
+      this.truthFeedback = '';
+      this.render();
+    });
+    backdrop.querySelector('[data-tr="wait"]')?.addEventListener('click', () => {
+      this.actions.onClockPuzzleTick();
+      this.truthWaitIdx = (this.truthWaitIdx + 1) % waiters.length;
+      this.truthFeedback = '';
+      this.render();
+    });
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (this.truthPondIdx === 1 && this.truthNameIdx === 1 && this.truthWaitIdx === 1) {
+        this.subModal = 'none';
+        this.actions.onFinalTruthSolved();
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.truthFeedback = 'The mirror trembles — remember what the Pond, Roll 047, and the Reflection truly are!';
+        this.render();
+      }
+    });
+
+    this.root.appendChild(backdrop);
+  }
+
+  private renderFinalChoiceModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(540px,95vw);border-color:rgba(255,90,104,0.55);">
+        <h2>PHASE IV — THE FINAL CHOICE</h2>
+        <p style="color:var(--text-muted);font-size:0.88rem;line-height:1.55;margin-bottom:18px;">
+          The reflection of Dev kneels before you as the college pond shatters into morning light. Choose how this cycle ends:
+        </p>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <button class="btn btn-primary" data-choice="truth" style="padding:16px 18px;text-align:left;line-height:1.45;">
+            <strong>1. Break the Cycle &amp; Remember Everything</strong><br/>
+            <span style="font-size:0.8rem;opacity:0.85;">Accept the truth of Roll 047 and force yourself awake from the nightmare.</span>
+          </button>
+          <button class="btn" data-choice="aria" style="padding:16px 18px;text-align:left;line-height:1.45;border-color:rgba(91,227,240,0.55);">
+            <strong>2. Hold On to Aria’s Hand &amp; Step Through the Pond</strong><br/>
+            <span style="font-size:0.8rem;opacity:0.85;">Refuse to let them erase Kunal, Ishan, Shetal, or Aria as you return to morning.</span>
+          </button>
+        </div>
+      </div>
+    `;
+    backdrop.querySelector('[data-choice="truth"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onFinalChoiceSelected('truth');
+    });
+    backdrop.querySelector('[data-choice="aria"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onFinalChoiceSelected('aria');
+    });
+    this.root.appendChild(backdrop);
+  }
+
   private renderEnding(): void {
     const wrap = document.createElement('div');
     wrap.className = 'ending-screen';
-    wrap.innerHTML = `
-      <div class="menu-eyebrow">End of Story</div>
-      <h1 class="ending-title">DAY SCHOLAR</h1>
-      <p class="ending-tagline">“I trust you’ll be on time for roll call tomorrow.”</p>
-      <div class="ending-credits">
-        Starring Dev, Kunal, Ishan, Shetal, Aria, the Watchman & the HOD<br/>
-        Featuring the 7 Seals: Roll Caller • Mirror Bride • Sheela’s Mask<br/>
-        Prakash the Whisperer • Kabir the Puppet Son • The HOD • The Principal<br/><br/>
-        Built in 3D for the Browser with Three.js, TypeScript & Web Audio API
-      </div>
-      <div class="ending-actions">
-        <button class="btn btn-primary" data-action="replay" style="text-align:center;min-width:160px;">Play Again</button>
-        <button class="btn" data-action="menu" style="text-align:center;min-width:160px;">Main Menu</button>
-      </div>
-    `;
+    if (this.attendanceEnding) {
+      wrap.style.background = '#000000';
+      wrap.innerHTML = `
+        <div style="letter-spacing:0.34em;font-size:0.82rem;color:#c9424e;text-transform:uppercase;margin-bottom:14px;">
+          Roll No. 047 • Day Scholar
+        </div>
+        <h1 class="ending-title" style="letter-spacing:0.22em;color:#ffffff;text-shadow:0 0 28px rgba(230,60,75,0.65);font-size:clamp(2.2rem,6vw,4.4rem);">
+          ATTENDANCE MARKED.
+        </h1>
+        <p class="ending-tagline" style="margin-top:18px;color:#b8b2bc;">
+          DAY SCHOLAR — THE SEVEN NIGHTMARES
+        </p>
+        <div class="ending-credits" style="margin-top:26px;opacity:0.82;">
+          The Last Student • The Warden • The Drowned Professor<br/>
+          The Puppet Master • The Memory Eater • The Headmaster • The One Who Was Waiting<br/><br/>
+          Starring Dev, Kunal, Ishan, Shetal, Aria &amp; The HOD<br/>
+          Built in 3D for the Browser with Three.js, TypeScript &amp; Web Audio API
+        </div>
+        <div class="ending-actions" style="margin-top:28px;">
+          <button class="btn btn-primary" data-action="replay" style="text-align:center;min-width:170px;">Play Again</button>
+          <button class="btn" data-action="menu" style="text-align:center;min-width:170px;">Main Menu</button>
+        </div>
+      `;
+    } else {
+      wrap.innerHTML = `
+        <div class="menu-eyebrow">End of Story</div>
+        <h1 class="ending-title">DAY SCHOLAR</h1>
+        <p class="ending-tagline">“I trust you’ll be on time for roll call tomorrow.”</p>
+        <div class="ending-credits">
+          Starring Dev, Kunal, Ishan, Shetal, Aria, the Watchman & the HOD<br/>
+          Featuring the 7 Seals: Roll Caller • Mirror Bride • Sheela’s Mask<br/>
+          Prakash the Whisperer • Kabir the Puppet Son • The HOD • The Principal<br/><br/>
+          Built in 3D for the Browser with Three.js, TypeScript & Web Audio API
+        </div>
+        <div class="ending-actions">
+          <button class="btn btn-primary" data-action="replay" style="text-align:center;min-width:160px;">Play Again</button>
+          <button class="btn" data-action="menu" style="text-align:center;min-width:160px;">Main Menu</button>
+        </div>
+      `;
+    }
     wrap.querySelector('[data-action="replay"]')?.addEventListener('click', () => {
       this.actions.onUiClick();
+      this.attendanceEnding = false;
       this.actions.onNewGame();
     });
     wrap.querySelector('[data-action="menu"]')?.addEventListener('click', () => {
       this.actions.onUiClick();
+      this.attendanceEnding = false;
       this.actions.onReturnToMenu();
     });
     this.root.appendChild(wrap);

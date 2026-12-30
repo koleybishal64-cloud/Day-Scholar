@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createContactShadowDisc } from '../core/GraphicsPipeline';
 
 export interface NpcConfig {
   name: string;
@@ -12,7 +13,7 @@ export interface NpcConfig {
   topColor: number;
   bottomColor: number;
   shoeColor?: number;
-  accentColor?: number; // scarf / lanyard / tie
+  accentColor?: number;
   seated?: boolean;
   scale?: number;
   showMarker?: boolean;
@@ -43,111 +44,152 @@ export class NpcActor {
       this.group.scale.setScalar(cfg.scale);
     }
 
-    const skinMat = new THREE.MeshStandardMaterial({ color: cfg.skinColor ?? 0xc6906a, roughness: 0.74 });
-    const hairMat = new THREE.MeshStandardMaterial({ color: cfg.hairColor ?? 0x1b1715, roughness: 0.88 });
-    const topMat = new THREE.MeshStandardMaterial({ color: cfg.topColor, roughness: 0.82 });
+    const skinMat = new THREE.MeshPhysicalMaterial({
+      color: cfg.skinColor ?? 0xc6906a,
+      roughness: 0.56,
+      sheen: 0.22,
+      sheenColor: new THREE.Color(0xe6b595)
+    });
+    const hairMat = new THREE.MeshStandardMaterial({ color: cfg.hairColor ?? 0x1b1715, roughness: 0.84 });
+    const topMat = new THREE.MeshStandardMaterial({ color: cfg.topColor, roughness: 0.84 });
     const bottomMat = new THREE.MeshStandardMaterial({ color: cfg.bottomColor, roughness: 0.88 });
-    const shoeMat = new THREE.MeshStandardMaterial({ color: cfg.shoeColor ?? 0x222226, roughness: 0.72 });
+    const shoeMat = new THREE.MeshStandardMaterial({ color: cfg.shoeColor ?? 0x222226, roughness: 0.58 });
 
-    // Torso
+    if (!this.seated) {
+      this.group.add(createContactShadowDisc(0.4, 0.42));
+    }
+
+    // Sculpted Torso
     this.torso = new THREE.Group();
-    this.torso.position.y = this.seated ? 0.62 : 0.88;
+    this.torso.position.y = this.seated ? 0.62 : 0.9;
     this.group.add(this.torso);
 
-    const chest = new THREE.Mesh(new THREE.BoxGeometry(0.41, 0.54, 0.22), topMat);
+    const chest = new THREE.Mesh(new THREE.CylinderGeometry(0.205, 0.17, 0.48, 14), topMat);
+    chest.scale.set(1.05, 1, 0.68);
     chest.position.y = 0.27;
     chest.castShadow = true;
     chest.receiveShadow = true;
     this.torso.add(chest);
 
-    // Optional scarf / lanyard / tie accent
+    const shoulders = new THREE.Mesh(new THREE.CapsuleGeometry(0.105, 0.26, 5, 10), topMat);
+    shoulders.rotation.z = Math.PI / 2;
+    shoulders.position.y = 0.46;
+    shoulders.castShadow = true;
+    this.torso.add(shoulders);
+
     if (cfg.accentColor !== undefined) {
       const accent = new THREE.Mesh(
-        new THREE.BoxGeometry(0.08, 0.34, 0.03),
-        new THREE.MeshStandardMaterial({ color: cfg.accentColor, roughness: 0.6 })
+        new THREE.BoxGeometry(0.068, 0.34, 0.02),
+        new THREE.MeshStandardMaterial({ color: cfg.accentColor, roughness: 0.55 })
       );
-      accent.position.set(0, 0.32, 0.115);
+      accent.position.set(0, 0.32, 0.14);
       this.torso.add(accent);
     }
 
     if (cfg.hasBackpack) {
       const pack = new THREE.Mesh(
-        new THREE.BoxGeometry(0.29, 0.38, 0.15),
-        new THREE.MeshStandardMaterial({ color: 0x302f33, roughness: 0.9 })
+        new THREE.CapsuleGeometry(0.13, 0.2, 5, 10),
+        new THREE.MeshStandardMaterial({ color: 0x2c2b30, roughness: 0.88 })
       );
-      pack.position.set(0, 0.27, -0.18);
+      pack.scale.set(1.15, 1, 0.65);
+      pack.position.set(0, 0.28, -0.19);
       pack.castShadow = true;
       this.torso.add(pack);
     }
 
-    // Head
+    // Organic Sculpted Head & Face
     this.head = new THREE.Group();
     this.head.position.y = 0.6;
     this.torso.add(this.head);
 
-    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.068, 0.1, 10), skinMat);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.066, 0.11, 10), skinMat);
     neck.position.y = -0.02;
     this.head.add(neck);
 
-    const skull = new THREE.Mesh(new THREE.BoxGeometry(0.23, 0.25, 0.23), skinMat);
-    skull.position.y = 0.125;
-    skull.castShadow = true;
-    this.head.add(skull);
+    const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.124, 16, 12), skinMat);
+    cranium.scale.set(0.94, 1.08, 1.0);
+    cranium.position.y = 0.14;
+    cranium.castShadow = true;
+    this.head.add(cranium);
 
-    const hairTop = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.1, 0.25), hairMat);
-    hairTop.position.set(0, 0.24, -0.01);
-    this.head.add(hairTop);
+    const jaw = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.064, 0.095, 12), skinMat);
+    jaw.position.set(0, 0.06, 0.016);
+    this.head.add(jaw);
 
-    const hairBack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.25, cfg.hairLong ? 0.36 : 0.17, cfg.hairLong ? 0.1 : 0.07),
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.042, 6), skinMat);
+    nose.rotation.x = Math.PI * 0.42;
+    nose.position.set(0, 0.12, 0.122);
+    this.head.add(nose);
+
+    const hairMain = new THREE.Mesh(
+      new THREE.SphereGeometry(0.132, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.62),
       hairMat
     );
-    hairBack.position.set(0, cfg.hairLong ? 0.06 : 0.15, -0.1);
-    this.head.add(hairBack);
+    hairMain.scale.set(0.96, 1.05, 1.04);
+    hairMain.position.set(0, 0.152, -0.01);
+    hairMain.castShadow = true;
+    this.head.add(hairMain);
 
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x161414 });
-    [-0.052, 0.052].forEach((ex) => {
-      const eye = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.02, 0.02), eyeMat);
-      eye.position.set(ex, 0.14, 0.118);
-      this.head.add(eye);
+    if (cfg.hairLong) {
+      const longHair = new THREE.Mesh(new THREE.CapsuleGeometry(0.11, 0.24, 5, 10), hairMat);
+      longHair.scale.set(1.15, 1.0, 0.55);
+      longHair.position.set(0, 0.02, -0.085);
+      this.head.add(longHair);
+    }
+
+    const scleraMat = new THREE.MeshStandardMaterial({ color: 0xf4f2ee, roughness: 0.12 });
+    const irisMat = new THREE.MeshStandardMaterial({ color: 0x1a1412, roughness: 0.1 });
+    [-0.042, 0.042].forEach((ex) => {
+      const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 6), scleraMat);
+      sclera.scale.set(1.12, 0.72, 0.6);
+      sclera.position.set(ex, 0.145, 0.108);
+      this.head.add(sclera);
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.01, 6, 6), irisMat);
+      iris.position.set(ex, 0.145, 0.118);
+      this.head.add(iris);
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.009, 0.01), hairMat);
+      brow.position.set(ex, 0.172, 0.114);
+      this.head.add(brow);
     });
 
-    // Arms
-    this.leftArm = this.makeArm(-0.27, topMat, skinMat);
-    this.rightArm = this.makeArm(0.27, topMat, skinMat);
+    // Sculpted Arms
+    this.leftArm = this.makeArm(-0.255, topMat, skinMat);
+    this.rightArm = this.makeArm(0.255, topMat, skinMat);
     if (this.seated) {
       this.leftArm.rotation.x = -0.58;
       this.rightArm.rotation.x = -0.58;
     }
     this.torso.add(this.leftArm, this.rightArm);
 
-    // Legs
+    // Sculpted Legs
     if (this.seated) {
-      [-0.11, 0.11].forEach((lx) => {
-        const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.145, 0.15, 0.42), bottomMat);
+      [-0.105, 0.105].forEach((lx) => {
+        const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.26, 5, 10), bottomMat);
+        thigh.rotation.x = Math.PI / 2;
         thigh.position.set(lx, 0.54, 0.18);
         this.group.add(thigh);
-        const shin = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.42, 0.15), bottomMat);
+        const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.058, 0.28, 5, 10), bottomMat);
         shin.position.set(lx, 0.28, 0.34);
         this.group.add(shin);
-        const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.09, 0.24), shoeMat);
+        const shoe = new THREE.Mesh(new THREE.CapsuleGeometry(0.052, 0.13, 5, 8), shoeMat);
+        shoe.rotation.x = Math.PI / 2;
         shoe.position.set(lx, 0.06, 0.39);
         this.group.add(shoe);
       });
     } else {
-      [-0.11, 0.11].forEach((lx) => {
-        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.66, 0.16), bottomMat);
+      [-0.105, 0.105].forEach((lx) => {
+        const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.56, 5, 10), bottomMat);
         leg.position.set(lx, 0.45, 0);
         leg.castShadow = true;
         this.group.add(leg);
-        const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.155, 0.095, 0.26), shoeMat);
-        shoe.position.set(lx, 0.06, 0.04);
+        const shoe = new THREE.Mesh(new THREE.CapsuleGeometry(0.054, 0.14, 5, 8), shoeMat);
+        shoe.rotation.x = Math.PI / 2;
+        shoe.position.set(lx, 0.06, 0.045);
         shoe.castShadow = true;
         this.group.add(shoe);
       });
     }
 
-    // Subtle floating quest marker diamond
     if (cfg.showMarker) {
       this.marker = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.11, 0),
@@ -166,19 +208,19 @@ export class NpcActor {
 
   public update(dt: number, elapsed: number, playerPos?: THREE.Vector3): void {
     const breath = Math.sin(elapsed * 2.0 + this.phase) * 0.012;
-    this.torso.position.y = (this.seated ? 0.62 : 0.88) + breath;
+    this.torso.position.y = (this.seated ? 0.62 : 0.9) + breath;
+    this.head.rotation.z = Math.sin(elapsed * 0.9 + this.phase) * 0.025;
 
     if (!this.seated) {
-      this.leftArm.rotation.z = Math.sin(elapsed * 1.4 + this.phase) * 0.03 + 0.04;
-      this.rightArm.rotation.z = -Math.sin(elapsed * 1.4 + this.phase) * 0.03 - 0.04;
+      this.leftArm.rotation.z = Math.sin(elapsed * 1.4 + this.phase) * 0.03 + 0.05;
+      this.rightArm.rotation.z = -Math.sin(elapsed * 1.4 + this.phase) * 0.03 - 0.05;
     }
 
-    // Subtle look-at when Dev walks nearby
     if (playerPos) {
       const dx = playerPos.x - this.group.position.x;
       const dz = playerPos.z - this.group.position.z;
       const dist = Math.hypot(dx, dz);
-      if (dist < 4.5 && !this.seated) {
+      if (dist < 5.0 && !this.seated) {
         const targetYaw = Math.atan2(dx, dz);
         let diff = targetYaw - this.group.rotation.y;
         while (diff > Math.PI) diff -= Math.PI * 2;
@@ -200,15 +242,18 @@ export class NpcActor {
 
   private makeArm(offsetX: number, topMat: THREE.Material, skinMat: THREE.Material): THREE.Group {
     const g = new THREE.Group();
-    g.position.set(offsetX, 0.47, 0);
-    const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.25, 0.125), topMat);
+    g.position.set(offsetX, 0.46, 0);
+    const sleeve = new THREE.Mesh(new THREE.CapsuleGeometry(0.054, 0.16, 5, 8), topMat);
     sleeve.position.y = -0.11;
     sleeve.castShadow = true;
     g.add(sleeve);
-    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.26, 0.095), skinMat);
-    arm.position.y = -0.34;
+    const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.042, 0.16, 5, 8), skinMat);
+    arm.position.y = -0.32;
     arm.castShadow = true;
     g.add(arm);
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 6), skinMat);
+    hand.position.y = -0.45;
+    g.add(hand);
     return g;
   }
 }

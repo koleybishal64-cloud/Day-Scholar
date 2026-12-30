@@ -1,14 +1,66 @@
-import type { GameSettings } from '../types';
+import type { GameSettings, GraphicsQuality, ShadowQuality } from '../types';
 
-const STORAGE_KEY = 'day_scholar_settings_v1';
+const STORAGE_KEY = 'day_scholar_settings_v2';
 
 export const DEFAULT_SETTINGS: GameSettings = {
   quality: 'high',
+  renderScale: 1.0,
+  shadowQuality: 'high',
+  postProcessing: true,
+  bloom: true,
+  fogQuality: 'high',
+  viewDistance: 150,
+  cameraMotion: true,
   volume: 0.7,
   sensitivity: 1.0,
   invertY: false,
   showFps: false
 };
+
+export function settingsForQualityPreset(quality: GraphicsQuality): Partial<GameSettings> {
+  if (quality === 'low') {
+    return {
+      quality,
+      renderScale: 0.75,
+      shadowQuality: 'off',
+      postProcessing: false,
+      bloom: false,
+      fogQuality: 'low',
+      viewDistance: 95
+    };
+  }
+  if (quality === 'medium') {
+    return {
+      quality,
+      renderScale: 0.9,
+      shadowQuality: 'medium',
+      postProcessing: true,
+      bloom: false,
+      fogQuality: 'medium',
+      viewDistance: 125
+    };
+  }
+  if (quality === 'ultra') {
+    return {
+      quality,
+      renderScale: 1.15,
+      shadowQuality: 'ultra',
+      postProcessing: true,
+      bloom: true,
+      fogQuality: 'high',
+      viewDistance: 180
+    };
+  }
+  return {
+    quality: 'high',
+    renderScale: 1.0,
+    shadowQuality: 'high',
+    postProcessing: true,
+    bloom: true,
+    fogQuality: 'high',
+    viewDistance: 150
+  };
+}
 
 export class SettingsManager {
   private settings: GameSettings;
@@ -29,9 +81,10 @@ export class SettingsManager {
 
   private load(): GameSettings {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('day_scholar_settings_v1');
       if (!raw) return { ...DEFAULT_SETTINGS };
       const parsed = JSON.parse(raw) as Partial<GameSettings>;
+      const validShadows: ShadowQuality[] = ['off', 'low', 'medium', 'high', 'ultra'];
       return {
         quality:
           parsed.quality === 'low' ||
@@ -40,6 +93,27 @@ export class SettingsManager {
           parsed.quality === 'ultra'
             ? parsed.quality
             : DEFAULT_SETTINGS.quality,
+        renderScale:
+          typeof parsed.renderScale === 'number'
+            ? Math.min(1.25, Math.max(0.6, parsed.renderScale))
+            : DEFAULT_SETTINGS.renderScale,
+        shadowQuality:
+          parsed.shadowQuality && validShadows.includes(parsed.shadowQuality)
+            ? parsed.shadowQuality
+            : DEFAULT_SETTINGS.shadowQuality,
+        postProcessing:
+          typeof parsed.postProcessing === 'boolean' ? parsed.postProcessing : DEFAULT_SETTINGS.postProcessing,
+        bloom: typeof parsed.bloom === 'boolean' ? parsed.bloom : DEFAULT_SETTINGS.bloom,
+        fogQuality:
+          parsed.fogQuality === 'low' || parsed.fogQuality === 'medium' || parsed.fogQuality === 'high'
+            ? parsed.fogQuality
+            : DEFAULT_SETTINGS.fogQuality,
+        viewDistance:
+          typeof parsed.viewDistance === 'number'
+            ? Math.min(180, Math.max(75, parsed.viewDistance))
+            : DEFAULT_SETTINGS.viewDistance,
+        cameraMotion:
+          typeof parsed.cameraMotion === 'boolean' ? parsed.cameraMotion : DEFAULT_SETTINGS.cameraMotion,
         volume:
           typeof parsed.volume === 'number'
             ? Math.min(1, Math.max(0, parsed.volume))

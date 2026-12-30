@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { AbilityId, AbilityState } from '../types';
+import type { AbilityId, AbilityState, PlayerUpgrades } from '../types';
 
 interface ExpandingRing {
   mesh: THREE.Mesh;
@@ -53,6 +53,10 @@ export class AbilitySystem {
   private flashLight: THREE.PointLight;
   private flashTimer = 0;
   private shieldRing: THREE.Mesh;
+  private echoUpgraded = false;
+  private pulseUpgraded = false;
+  private resistAdvanced = false;
+  private finalAscended = false;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -78,6 +82,45 @@ export class AbilitySystem {
     });
   }
 
+  public applyUpgrades(u: PlayerUpgrades): void {
+    this.echoUpgraded = u.echoSenseUpgraded;
+    this.pulseUpgraded = u.pulseBreakUpgraded;
+    this.resistAdvanced = u.memoryResistAdvanced;
+    this.finalAscended = u.finalUpgrade;
+
+    this.states.echo_sense.maxCooldown = u.finalUpgrade ? 3.0 : u.echoSenseUpgraded ? 4.0 : 6.0;
+    this.states.echo_sense.name = u.finalUpgrade
+      ? 'Echo Sense III'
+      : u.echoSenseUpgraded
+        ? 'Echo Sense II'
+        : 'Echo Sense';
+
+    this.states.pulse_break.maxCooldown = u.finalUpgrade ? 4.6 : u.pulseBreakUpgraded ? 6.0 : 8.5;
+    this.states.pulse_break.name = u.finalUpgrade
+      ? 'Pulse Break III'
+      : u.pulseBreakUpgraded
+        ? 'Pulse Break II'
+        : 'Pulse Break';
+
+    this.states.mindflare.maxCooldown = u.finalUpgrade ? 5.8 : u.mindflareMastered ? 7.5 : 10.0;
+    this.states.mindflare.name = u.finalUpgrade
+      ? 'Mindflare III'
+      : u.mindflareMastered
+        ? 'Mindflare II'
+        : 'Mindflare';
+
+    this.states.memory_resist.maxCooldown = u.finalUpgrade ? 8.5 : u.memoryResistAdvanced ? 10.5 : 14.0;
+    this.states.memory_resist.name = u.finalUpgrade
+      ? 'Memory Resist III'
+      : u.memoryResistAdvanced
+        ? 'Memory Resist II'
+        : 'Memory Resist';
+  }
+
+  public isEchoUpgraded(): boolean {
+    return this.echoUpgraded;
+  }
+
   public resetCooldowns(): void {
     (Object.keys(this.states) as AbilityId[]).forEach((k) => {
       this.states[k].cooldown = 0;
@@ -99,26 +142,26 @@ export class AbilitySystem {
     ab.cooldown = ab.maxCooldown;
 
     if (id === 'echo_sense') {
-      ab.activeTimer = 5.0;
-      this.spawnRing(origin, 0x5be3f0, 20, 1.35);
-      this.spawnRing(origin, 0xf2cf7e, 12, 1.0);
+      ab.activeTimer = this.finalAscended ? 10.5 : this.echoUpgraded ? 8.5 : 5.0;
+      this.spawnRing(origin, 0x5be3f0, this.finalAscended ? 36 : this.echoUpgraded ? 30 : 20, 1.35);
+      this.spawnRing(origin, 0xf2cf7e, this.finalAscended ? 22 : this.echoUpgraded ? 18 : 12, 1.0);
     } else if (id === 'pulse_break') {
       ab.activeTimer = 0.5;
-      this.spawnRing(origin, 0xff9e4f, 8.5, 0.52);
+      this.spawnRing(origin, 0xff9e4f, this.finalAscended ? 14.5 : this.pulseUpgraded ? 12 : 8.5, 0.52);
       this.flashLight.color.set(0xffb466);
       this.flashLight.position.set(origin.x, origin.y + 1.2, origin.z);
-      this.flashLight.intensity = 12;
+      this.flashLight.intensity = this.finalAscended ? 16 : 12;
       this.flashTimer = 0.45;
     } else if (id === 'mindflare') {
       ab.activeTimer = 0.6;
-      this.spawnRing(origin, 0xfff5d1, 14, 0.42);
+      this.spawnRing(origin, 0xfff5d1, this.finalAscended ? 18 : 14, 0.42);
       this.flashLight.color.set(0xfff9e6);
       this.flashLight.position.set(origin.x, origin.y + 1.5, origin.z);
-      this.flashLight.intensity = 22;
+      this.flashLight.intensity = this.finalAscended ? 28 : 22;
       this.flashTimer = 0.55;
     } else if (id === 'memory_resist') {
-      ab.activeTimer = 6.0;
-      this.spawnRing(origin, 0xd49eff, 3.2, 0.65);
+      ab.activeTimer = this.finalAscended ? 11.0 : this.resistAdvanced ? 9.0 : 6.0;
+      this.spawnRing(origin, 0xd49eff, this.finalAscended ? 4.2 : 3.2, 0.65);
       this.shieldRing.visible = true;
     }
 
