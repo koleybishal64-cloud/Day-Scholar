@@ -182,7 +182,7 @@ export class FloodedLabScene {
       this.group.add(pipe);
     });
 
-    // Dynamic 3D Animated GLSL Fresnel Water Plane (interactive ripples & live electric arcs!)
+    // Single-pass Animated GLSL Fresnel + Voronoi Caustics Water Plane (60 FPS smooth!)
     this.waterMat = createRealisticWaterMaterial({
       deepColor: 0x071c22,
       shallowColor: 0x1e5c68,

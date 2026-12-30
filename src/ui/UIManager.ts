@@ -39,6 +39,9 @@ export interface UIActions {
   onAdminPuzzleSolved: () => void;
   onFinalTruthSolved: () => void;
   onFinalChoiceSelected: (choice: 'truth' | 'aria') => void;
+  onCampusBuildingPuzzleSolved: (
+    kind: 'campus_lab' | 'campus_hostel' | 'campus_admin' | 'campus_library'
+  ) => void;
   onSettingsChange: (patch: Partial<GameSettings>) => void;
   onAdvanceDialogue: () => void;
   onUiClick: () => void;
@@ -51,7 +54,10 @@ export class UIManager {
   private readonly damageFlashEl: HTMLElement | null;
   private readonly hideOverlayEl: HTMLElement | null;
   private readonly actions: UIActions;
-  private subModal: 'none' | 'settings' | 'controls' | 'inventory' | 'bosses' | 'clock_puzzle' | 'keypad_puzzle' | 'circuit_puzzle' | 'stage_puzzle' | 'memory_puzzle' | 'admin_puzzle' | 'final_truth_puzzle' | 'final_choice' = 'none';
+  private subModal: 'none' | 'settings' | 'controls' | 'inventory' | 'bosses' | 'clock_puzzle' | 'keypad_puzzle' | 'circuit_puzzle' | 'stage_puzzle' | 'memory_puzzle' | 'admin_puzzle' | 'final_truth_puzzle' | 'final_choice' | 'campus_building_puzzle' = 'none';
+  private campusPuzzleKind: 'campus_lab' | 'campus_hostel' | 'campus_admin' | 'campus_library' = 'campus_lab';
+  private campusDials: [number, number, number] = [0, 0, 0];
+  private campusPuzzleFeedback = '';
   private toastTimer: number | null = null;
   private bossesDefeated = new Set<BossId>();
   private nightmareDefeated = new Set<NightmareBossId>();
@@ -201,6 +207,16 @@ export class UIManager {
 
   public openFinalChoiceModal(): void {
     this.subModal = 'final_choice';
+    this.render();
+  }
+
+  public openCampusBuildingPuzzle(
+    kind: 'campus_lab' | 'campus_hostel' | 'campus_admin' | 'campus_library'
+  ): void {
+    this.campusPuzzleKind = kind;
+    this.campusDials = [0, 0, 0];
+    this.campusPuzzleFeedback = '';
+    this.subModal = 'campus_building_puzzle';
     this.render();
   }
 
@@ -382,6 +398,18 @@ export class UIManager {
     } else if (this.sceneId === 'final_nightmare') {
       this.atmospherePill.textContent = 'Door VII • The Final Nightmare';
       this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'campus_lab') {
+      this.atmospherePill.textContent = 'Science & Lab Block • B-12';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'campus_hostel') {
+      this.atmospherePill.textContent = 'Hostel Block • Room 204';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'campus_admin') {
+      this.atmospherePill.textContent = 'Exam & Admin • Registrar Vault';
+      this.atmospherePill.classList.add('horror');
+    } else if (this.sceneId === 'campus_library') {
+      this.atmospherePill.textContent = 'Central Library • Reading Hall';
+      this.atmospherePill.classList.add('horror');
     } else {
       this.atmospherePill.textContent =
         this.atmosphere === 'day'
@@ -436,6 +464,8 @@ export class UIManager {
       this.renderFinalTruthPuzzleModal();
     } else if (this.subModal === 'final_choice') {
       this.renderFinalChoiceModal();
+    } else if (this.subModal === 'campus_building_puzzle') {
+      this.renderCampusBuildingPuzzleModal();
     }
   }
 
@@ -1510,6 +1540,123 @@ export class UIManager {
       this.subModal = 'none';
       this.actions.onFinalChoiceSelected('aria');
     });
+    this.root.appendChild(backdrop);
+  }
+
+  private renderCampusBuildingPuzzleModal(): void {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'overlay-backdrop';
+
+    const kind = this.campusPuzzleKind;
+    let title = '';
+    let subtitle = '';
+    let accent = '#4ef2ff';
+    let labels: [string, string, string] = ['DIAL I', 'DIAL II', 'DIAL III'];
+    let options: [string[], string[], string[]];
+    let target: [number, number, number];
+    let failHint = '';
+
+    if (kind === 'campus_lab') {
+      title = 'OSCILLOSCOPE RESONANCE LOCK';
+      subtitle = 'Tune the containment tank to the exact Pond Water frequency recorded in Dr. Menon’s Lab Logs (XX.X Hz).';
+      accent = '#4ef2ff';
+      labels = ['TENS (Hz)', 'ONES (Hz)', 'TENTH (.X)'];
+      const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+      options = [digits, digits, digits];
+      target = [4, 7, 0];
+      failHint = 'Frequency mismatch! Read both Lab Logs on the benches (Roll 047 → 47.0 Hz).';
+    } else if (kind === 'campus_hostel') {
+      title = 'ROOM 204 — CURFEW LOCKBOX';
+      subtitle = 'Enter the 3-digit curfew combination pieced together from the Hostel Notice, Bunk #204-B, and Static Radio.';
+      accent = '#ff6b52';
+      labels = ['DIGIT I', 'DIGIT II', 'DIGIT III'];
+      const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+      options = [digits, digits, digits];
+      target = [6, 3, 0];
+      failHint = 'The padlock refuses to budge. Remember the cursed curfew time: 6:30 PM (6 - 3 - 0).';
+    } else if (kind === 'campus_admin') {
+      title = 'HOD SEALED ATTENDANCE VAULT';
+      subtitle = 'Authenticate the Registrar Cipher using the 3 open Attendance Ledgers across the examination desks.';
+      accent = '#ff4060';
+      labels = ['ENROLLMENT ROLL', 'CURFEW MINUTE', 'HOD DIRECTIVE'];
+      options = [
+        ['ROLL 042', 'ROLL 047', 'ROLL 104'],
+        ['5:00 PM', '6:30 PM', '9:00 PM'],
+        ['CLASS DISMISSED', 'EXAM PASSED', 'ATTENDANCE MARKED']
+      ];
+      target = [1, 1, 2];
+      failHint = 'ACCESS DENIED. Inspect all 3 Attendance Ledgers on the exam benches!';
+    } else {
+      title = 'CENTRAL LIBRARY — TRUE TIMELINE';
+      subtitle = 'Restore PIT College’s buried chronology from the 3 Golden Folios Aria hid across the Reading Hall.';
+      accent = '#f5c76b';
+      labels = ['YEAR 1 (FIRST)', 'YEAR 2 (SECOND)', 'YEAR 3 (THIRD)'];
+      const events = ['THE MEMORY WIPE', 'THE POND EXPERIMENT', '6:30 PM DISAPPEARANCE'];
+      options = [events, events, events];
+      target = [1, 2, 0];
+      failHint = 'The pedestal stays dark. Check the 3 Golden Folios (Experiment → 6:30 PM Disappearance → Memory Wipe).';
+    }
+
+    backdrop.innerHTML = `
+      <div class="panel" style="width:min(540px,95vw);border-color:${accent}66;">
+        <h2 style="color:${accent};">${title}</h2>
+        <p style="color:var(--text-muted);font-size:0.86rem;line-height:1.5;margin-bottom:16px;">${subtitle}</p>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px;">
+          ${[0, 1, 2]
+            .map(
+              (idx) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);border-radius:10px;padding:10px 14px;">
+              <span style="font-size:0.78rem;letter-spacing:0.12em;color:var(--text-muted);">${labels[idx]}</span>
+              <button class="btn" data-dial="${idx}" style="min-width:210px;font-weight:700;color:${accent};border-color:${accent}55;">
+                ${options[idx][this.campusDials[idx]]} ▸
+              </button>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+        ${
+          this.campusPuzzleFeedback
+            ? `<div style="color:#ff7e8a;font-size:0.84rem;margin-bottom:12px;">${this.escape(this.campusPuzzleFeedback)}</div>`
+            : ''
+        }
+        <div style="display:flex;gap:10px;justify-content:flex-end;">
+          <button class="btn" data-action="close">Step Back</button>
+          <button class="btn btn-primary" data-action="submit">Unlock</button>
+        </div>
+      </div>
+    `;
+
+    [0, 1, 2].forEach((idx) => {
+      backdrop.querySelector(`[data-dial="${idx}"]`)?.addEventListener('click', () => {
+        this.actions.onClockPuzzleTick();
+        this.campusDials[idx] = (this.campusDials[idx] + 1) % options[idx].length;
+        this.campusPuzzleFeedback = '';
+        this.render();
+      });
+    });
+
+    backdrop.querySelector('[data-action="submit"]')?.addEventListener('click', () => {
+      if (
+        this.campusDials[0] === target[0] &&
+        this.campusDials[1] === target[1] &&
+        this.campusDials[2] === target[2]
+      ) {
+        this.subModal = 'none';
+        this.actions.onCampusBuildingPuzzleSolved(kind);
+      } else {
+        this.actions.onClockPuzzleTick();
+        this.campusPuzzleFeedback = failHint;
+        this.render();
+      }
+    });
+
+    backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.actions.onUiClick();
+      this.subModal = 'none';
+      this.actions.onResume();
+    });
+
     this.root.appendChild(backdrop);
   }
 

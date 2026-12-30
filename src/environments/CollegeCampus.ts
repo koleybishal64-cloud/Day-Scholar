@@ -9,6 +9,7 @@ import {
   createWetPuddle
 } from '../core/GraphicsPipeline';
 import { createWetReflectiveFloorMaterial, updateWetFloorUniforms } from '../core/ReflectiveFloorShader';
+import { createAtmosphericSkyMaterial } from '../core/SkyShader';
 import { createRealisticWaterMaterial } from '../core/WaterShader';
 import { NpcActor } from '../entities/NpcActor';
 import type { AtmosphereMode, HidingSpot, Interactable } from '../types';
@@ -32,6 +33,12 @@ export interface CampusCallbacks {
   onEnterLibrary: () => void;
   onActivatePondRitual: () => void;
   onEnterAuditorium: () => void;
+  onEnterScienceLab: () => void;
+  onEnterHostelBlock: () => void;
+  onEnterAdminBlock: () => void;
+  onEnterCentralLibrary: () => void;
+  onInspectCourtSecret: () => void;
+  onInspectParkingSecret: () => void;
 }
 
 interface FlickerLight {
@@ -80,6 +87,12 @@ export class CollegeCampus {
   private clockHourHand!: THREE.Mesh;
   private markerMeshes: THREE.Mesh[] = [];
   private npcs: NpcActor[] = [];
+  private walkingStudents: Array<{
+    actor: NpcActor;
+    waypoints: THREE.Vector3[];
+    wpIdx: number;
+    speed: number;
+  }> = [];
   private npcGroup = new THREE.Group();
   private npcInteractables: Interactable[] = [];
   private questNpcRefs: Record<string, NpcActor> = {};
@@ -122,6 +135,7 @@ export class CollegeCampus {
     );
     this.buildCanteenPavilion(callbacks.onInteractCanteen);
     this.buildCollegePond(callbacks.onInteractPond);
+    this.buildExpandedCampusBuildings(callbacks);
     this.buildTrees();
     this.buildHidingSpots(callbacks.onToggleHide);
     this.buildHorrorParticles();
@@ -201,7 +215,12 @@ export class CollegeCampus {
       }
     });
 
-    // Animate GLSL Pond Water Shader (waves, Fresnel, Dev proximity ripples, ritual distortion)
+    // Animate HDRI Atmospheric Scattering Sky & drifting volumetric clouds!
+    if (this.skyMat && this.skyMat.uniforms.uTime) {
+      this.skyMat.uniforms.uTime.value = elapsed;
+    }
+
+    // Animate GLSL Pond Water Shader (waves, Fresnel, Voronoi caustics, Dev proximity ripples, ritual distortion)
     if (this.pondMat) {
       this.pondMat.uniforms.uTime.value = elapsed;
       if (playerPos) {
@@ -275,9 +294,28 @@ export class CollegeCampus {
       m.position.y = (m.userData.baseY as number) + Math.sin(elapsed * 2.6 + i) * 0.08;
     });
 
-    // Update living NPCs when present
+    // Update living NPCs & strolling campus students when present
     if (this.npcGroup.visible) {
       this.npcs.forEach((npc) => npc.update(dt, elapsed, playerPos));
+      this.walkingStudents.forEach((ws) => {
+        const target = ws.waypoints[ws.wpIdx];
+        const pos = ws.actor.group.position;
+        const dx = target.x - pos.x;
+        const dz = target.z - pos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 0.45) {
+          ws.wpIdx = (ws.wpIdx + 1) % ws.waypoints.length;
+        } else {
+          pos.x += (dx / dist) * ws.speed * dt;
+          pos.z += (dz / dist) * ws.speed * dt;
+          const desiredYaw = Math.atan2(dx, dz);
+          let diff = desiredYaw - ws.actor.group.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          ws.actor.group.rotation.y += diff * Math.min(1, dt * 4.5);
+          ws.actor.updateWalking(dt, elapsed, ws.speed);
+        }
+      });
     }
     if (this.ariaCampus?.group.visible) {
       this.ariaCampus.update(dt, elapsed, playerPos);
@@ -684,12 +722,91 @@ export class CollegeCampus {
       this.npcs.push(stu);
       this.npcGroup.add(stu.group);
     });
+
+    // --- BALANCED CAMPUS STUDENTS (Smooth 60 FPS — 8 well-placed students + 4 walking students!) ---
+    const campusCrowd: Array<{
+      x: number;
+      y?: number;
+      z: number;
+      yaw: number;
+      top: number;
+      bot?: number;
+      long?: boolean;
+      bag?: boolean;
+      skin?: number;
+    }> = [
+      // Outside Gate / Bus Stop
+      { x: 8.8, z: 22.0, yaw: -2.4, top: 0x3b607a, bag: true },
+      // Courtyard Benches
+      { x: 4.3, z: 9.6, yaw: -1.1, top: 0x2f4d68, bag: true },
+      { x: -4.4, z: 11.4, yaw: 1.4, top: 0x5a4a78, long: true, bag: true },
+      // Canteen Pavilion
+      { x: 15.4, y: 0.22, z: 6.2, yaw: 1.1, top: 0x8e4238, bag: true },
+      { x: 16.4, y: 0.22, z: 9.2, yaw: -1.4, top: 0x456b48, long: true },
+      // West Science & Lab Block Porch
+      { x: -30.5, z: -9.0, yaw: 1.5, top: 0x3a526e, bag: true },
+      // East Central Library Steps
+      { x: 30.2, z: -9.2, yaw: -1.5, top: 0x6e4a38, long: true, bag: true },
+      // Back Quadrangle Basketball Court
+      { x: -9.6, z: -33.2, yaw: 1.5, top: 0xb8523c }
+    ];
+
+    campusCrowd.forEach((s, idx) => {
+      const stu = new NpcActor({
+        name: `CampusStudent_${idx}`,
+        x: s.x,
+        y: s.y ?? 0,
+        z: s.z,
+        yaw: s.yaw,
+        topColor: s.top,
+        bottomColor: s.bot ?? (idx % 2 === 0 ? 0x232934 : 0x2e2c2a),
+        skinColor: s.skin ?? (idx % 3 === 0 ? 0xd29c76 : idx % 3 === 1 ? 0xbe8560 : 0xc9926b),
+        hairLong: s.long,
+        hasBackpack: s.bag
+      });
+      this.npcs.push(stu);
+      this.npcGroup.add(stu.group);
+    });
+
+    // --- 4 ANIMATED STROLLING CAMPUS STUDENTS (Lightweight & lively!) ---
+    const walkRoutes: Array<{ top: number; long?: boolean; speed: number; pts: Array<[number, number]> }> = [
+      { top: 0x3b6284, speed: 1.55, pts: [[-2.4, 17.5], [-2.4, 1.8], [-22, 1.8], [-22, -24], [-2.4, 1.8]] },
+      { top: 0x94485a, long: true, speed: 1.45, pts: [[2.6, 17.5], [2.6, 1.8], [22, 1.8], [22, -24], [2.6, 1.8]] },
+      { top: 0x4a7254, speed: 1.6, pts: [[-28, 1.2], [28, 1.2], [28, -22], [-28, -22]] },
+      { top: 0xa24844, long: true, speed: 1.5, pts: [[-14, -24], [14, -24], [14, -42], [-14, -42]] }
+    ];
+
+    walkRoutes.forEach((wr, idx) => {
+      const start = wr.pts[0];
+      const actor = new NpcActor({
+        name: `Walker_${idx}`,
+        x: start[0],
+        z: start[1],
+        topColor: wr.top,
+        bottomColor: idx % 2 === 0 ? 0x222832 : 0x2c2b2e,
+        hairLong: wr.long,
+        hasBackpack: true
+      });
+      this.npcGroup.add(actor.group);
+      this.walkingStudents.push({
+        actor,
+        waypoints: wr.pts.map(([x, z]) => new THREE.Vector3(x, 0, z)),
+        wpIdx: 1,
+        speed: wr.speed
+      });
+    });
   }
 
   private applyAtmosphere(mode: AtmosphereMode): void {
     if (mode === 'day') {
-      this.skyMat.uniforms.uTop.value.set(0x4b7eb3);
-      this.skyMat.uniforms.uHorizon.value.set(0xe9cfa6);
+      this.skyMat.uniforms.uTop.value.set(0x2862a8);
+      this.skyMat.uniforms.uHorizon.value.set(0xecd4ae);
+      this.skyMat.uniforms.uSunDir.value.set(0.45, 0.62, 0.35).normalize();
+      this.skyMat.uniforms.uSunColor.value.set(0xfff0cc);
+      this.skyMat.uniforms.uCloudColor.value.set(0xf8efe2);
+      this.skyMat.uniforms.uCloudShadow.value.set(0x8ba2ba);
+      this.skyMat.uniforms.uCloudCoverage.value = 0.45;
+      this.skyMat.uniforms.uStarIntensity.value = 0.0;
       this.fog.color.set(0xdcc9ab);
       this.fog.density = 0.011;
       this.sunLight.color.set(0xffe1b5);
@@ -734,8 +851,14 @@ export class CollegeCampus {
       this.pondMat.uniforms.uSkyColor.value.set(0x9bc4e6);
       this.pondMat.uniforms.uSpecularColor.value.set(0xfff1cc);
     } else if (mode === 'dusk') {
-      this.skyMat.uniforms.uTop.value.set(0x1b2038);
-      this.skyMat.uniforms.uHorizon.value.set(0xb66041);
+      this.skyMat.uniforms.uTop.value.set(0x161c38);
+      this.skyMat.uniforms.uHorizon.value.set(0xc9623c);
+      this.skyMat.uniforms.uSunDir.value.set(-0.72, 0.24, 0.36).normalize();
+      this.skyMat.uniforms.uSunColor.value.set(0xff8e4c);
+      this.skyMat.uniforms.uCloudColor.value.set(0xe88a5e);
+      this.skyMat.uniforms.uCloudShadow.value.set(0x3a2a3e);
+      this.skyMat.uniforms.uCloudCoverage.value = 0.58;
+      this.skyMat.uniforms.uStarIntensity.value = 0.15;
       this.fog.color.set(0x4d3a46);
       this.fog.density = 0.018;
       this.sunLight.color.set(0xff9c63);
@@ -780,9 +903,15 @@ export class CollegeCampus {
       this.pondMat.uniforms.uSkyColor.value.set(0xb66041);
       this.pondMat.uniforms.uSpecularColor.value.set(0xffb472);
     } else {
-      // Horror Night — Dark blue-grey cinema fog, luminous full moon, rain-slick mirror road & red corridor beacon!
-      this.skyMat.uniforms.uTop.value.set(0x04070d);
-      this.skyMat.uniforms.uHorizon.value.set(0x13202e);
+      // Horror Night — Dark blue-grey cinema fog, luminous full moon, storm clouds, rain-slick mirror road & red corridor beacon!
+      this.skyMat.uniforms.uTop.value.set(0x03060c);
+      this.skyMat.uniforms.uHorizon.value.set(0x132232);
+      this.skyMat.uniforms.uSunDir.value.set(0.03, 0.46, -0.88).normalize();
+      this.skyMat.uniforms.uSunColor.value.set(0xcce4ff);
+      this.skyMat.uniforms.uCloudColor.value.set(0x283e54);
+      this.skyMat.uniforms.uCloudShadow.value.set(0x070d16);
+      this.skyMat.uniforms.uCloudCoverage.value = 0.72;
+      this.skyMat.uniforms.uStarIntensity.value = 0.75;
       this.fog.color.set(0x0a1119);
       this.fog.density = 0.032;
       this.sunLight.color.set(0x7ca6cc);
@@ -863,33 +992,9 @@ export class CollegeCampus {
     this.fog = new THREE.FogExp2(0xdcc9ab, 0.011);
     this.scene.fog = this.fog;
 
-    this.skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms: {
-        uTop: { value: new THREE.Color(0x4b7eb3) },
-        uHorizon: { value: new THREE.Color(0xe9cfa6) }
-      },
-      vertexShader: `
-        varying vec3 vWorldPos;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uTop;
-        uniform vec3 uHorizon;
-        varying vec3 vWorldPos;
-        void main() {
-          float h = normalize(vWorldPos).y;
-          float t = smoothstep(-0.08, 0.62, h);
-          gl_FragColor = vec4(mix(uHorizon, uTop, t), 1.0);
-        }
-      `
-    });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(95, 24, 16), this.skyMat);
+    // Physically-inspired Rayleigh + Mie Atmospheric Scattering Sky with drifting volumetric clouds!
+    this.skyMat = createAtmosphericSkyMaterial();
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(150, 32, 20), this.skyMat);
     this.group.add(this.skyDome);
 
     // Large luminous full moon + atmospheric blue-white halo framed behind PIT COLLEGE arch (reference top-left!)
@@ -943,13 +1048,13 @@ export class CollegeCampus {
   }
 
   private buildGroundAndRoad(): void {
-    // Main base earth/grass ground
+    // Expanded sprawling Indian engineering college campus grounds (190m x 170m)
     const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(110, 100),
+      new THREE.PlaneGeometry(190, 170),
       new THREE.MeshStandardMaterial({ map: this.textures.grass, roughness: 0.96, metalness: 0.0 })
     );
     ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.01;
+    ground.position.set(0, -0.01, -12);
     ground.receiveShadow = true;
     this.group.add(ground);
 
@@ -977,15 +1082,27 @@ export class CollegeCampus {
     spine.receiveShadow = true;
     this.group.add(spine);
 
-    // Wide paved plaza in front of academic block steps
-    const plaza = new THREE.Mesh(new THREE.BoxGeometry(36, 0.04, 4.4), pavingMat);
+    // Wide paved plaza in front of academic block steps stretching out to West Lab & East Library
+    const plaza = new THREE.Mesh(new THREE.BoxGeometry(68, 0.04, 4.8), pavingMat);
     plaza.position.set(0, 0.0, 0.6);
     plaza.receiveShadow = true;
     this.group.add(plaza);
 
-    // Cross path to canteen (east)
-    const eastPath = new THREE.Mesh(new THREE.BoxGeometry(14, 0.035, 3.2), pavingMat);
-    eastPath.position.set(10.5, 0.0, 7.6);
+    // Side avenues connecting front plaza to the Back Quadrangle, Hostel, Admin Block & Basketball Court
+    [-22.5, 22.5].forEach((ax) => {
+      const ave = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.038, 44), pavingMat);
+      ave.position.set(ax, 0.0, -18.0);
+      ave.receiveShadow = true;
+      this.group.add(ave);
+    });
+    const backWalk = new THREE.Mesh(new THREE.BoxGeometry(72, 0.038, 4.4), pavingMat);
+    backWalk.position.set(0, 0.0, -23.5);
+    backWalk.receiveShadow = true;
+    this.group.add(backWalk);
+
+    // Cross path to canteen & student parking (east)
+    const eastPath = new THREE.Mesh(new THREE.BoxGeometry(26, 0.035, 3.2), pavingMat);
+    eastPath.position.set(16.5, 0.0, 7.6);
     eastPath.receiveShadow = true;
     this.group.add(eastPath);
 
@@ -996,14 +1113,14 @@ export class CollegeCampus {
     this.group.add(westPath);
 
     // Outside approach road + bus stop shoulder (mirror-slick rain asphalt at night!)
-    const road = new THREE.Mesh(new THREE.BoxGeometry(90, 0.03, 9.5), this.wetRoadMat);
+    const road = new THREE.Mesh(new THREE.BoxGeometry(140, 0.03, 9.5), this.wetRoadMat);
     road.position.set(0, -0.02, 24.8);
     road.receiveShadow = true;
     this.group.add(road);
 
     // Road center yellow dashed markings
     const lineMat = new THREE.MeshBasicMaterial({ color: 0xe3b94f });
-    for (let x = -32; x <= 32; x += 6) {
+    for (let x = -56; x <= 56; x += 6) {
       const dash = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.01, 0.22), lineMat);
       dash.position.set(x, 0.0, 24.8);
       this.group.add(dash);
@@ -1041,40 +1158,40 @@ export class CollegeCampus {
     const terraMat = new THREE.MeshStandardMaterial({ map: this.textures.terracotta, roughness: 0.85 });
     const ironMat = new THREE.MeshStandardMaterial({ color: 0x1e2226, roughness: 0.55, metalness: 0.65 });
 
-    // Front compound walls with gate opening at x = -4.2..4.2
-    const leftWall = new THREE.Mesh(new THREE.BoxGeometry(28, 2.2, 0.5), creamMat);
-    leftWall.position.set(-18.2, 1.1, 19.6);
+    // Expanded Front compound walls with gate opening at x = -4.2..4.2 (spanning x = -58..+58)
+    const leftWall = new THREE.Mesh(new THREE.BoxGeometry(54, 2.2, 0.5), creamMat);
+    leftWall.position.set(-31.2, 1.1, 19.6);
     leftWall.castShadow = true;
     leftWall.receiveShadow = true;
     this.group.add(leftWall);
-    this.collision.addBox('front_wall_l', -18.2, 1.2, 19.6, 28, 2.6, 0.7);
+    this.collision.addBox('front_wall_l', -31.2, 1.2, 19.6, 54, 2.6, 0.7);
 
-    const rightWall = new THREE.Mesh(new THREE.BoxGeometry(28, 2.2, 0.5), creamMat);
-    rightWall.position.set(18.2, 1.1, 19.6);
+    const rightWall = new THREE.Mesh(new THREE.BoxGeometry(54, 2.2, 0.5), creamMat);
+    rightWall.position.set(31.2, 1.1, 19.6);
     rightWall.castShadow = true;
     rightWall.receiveShadow = true;
     this.group.add(rightWall);
-    this.collision.addBox('front_wall_r', 18.2, 1.2, 19.6, 28, 2.6, 0.7);
+    this.collision.addBox('front_wall_r', 31.2, 1.2, 19.6, 54, 2.6, 0.7);
 
-    // Side & back compound walls
-    const westWall = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.4, 44), creamMat);
-    westWall.position.set(-32, 1.2, -2);
+    // Expanded Side & Back compound walls (116m x 70m campus enclosure!)
+    const westWall = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.5, 70), creamMat);
+    westWall.position.set(-58, 1.25, -15);
     this.group.add(westWall);
-    this.collision.addBox('west_wall', -32, 1.2, -2, 0.7, 2.8, 44);
+    this.collision.addBox('west_wall', -58, 1.25, -15, 0.7, 2.8, 70);
 
-    const eastWall = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.4, 44), creamMat);
-    eastWall.position.set(32, 1.2, -2);
+    const eastWall = new THREE.Mesh(new THREE.BoxGeometry(0.5, 2.5, 70), creamMat);
+    eastWall.position.set(58, 1.25, -15);
     this.group.add(eastWall);
-    this.collision.addBox('east_wall', 32, 1.2, -2, 0.7, 2.8, 44);
+    this.collision.addBox('east_wall', 58, 1.25, -15, 0.7, 2.8, 70);
 
-    const northWall = new THREE.Mesh(new THREE.BoxGeometry(64.5, 2.4, 0.5), creamMat);
-    northWall.position.set(0, 1.2, -24);
+    const northWall = new THREE.Mesh(new THREE.BoxGeometry(116.5, 2.5, 0.5), creamMat);
+    northWall.position.set(0, 1.25, -50);
     this.group.add(northWall);
-    this.collision.addBox('north_wall', 0, 1.2, -24, 65, 2.8, 0.7);
+    this.collision.addBox('north_wall', 0, 1.25, -50, 117, 2.8, 0.7);
 
     // Terracotta coping trim along front walls
-    [-18.2, 18.2].forEach((wx) => {
-      const cap = new THREE.Mesh(new THREE.BoxGeometry(28.1, 0.22, 0.72), terraMat);
+    [-31.2, 31.2].forEach((wx) => {
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(54.1, 0.22, 0.72), terraMat);
       cap.position.set(wx, 2.25, 19.6);
       this.group.add(cap);
     });
@@ -1868,7 +1985,7 @@ export class CollegeCampus {
     rim.receiveShadow = true;
     this.group.add(rim);
 
-    // Animated GLSL Fresnel Water Surface (interactive ripples + ritual distortion)
+    // Single-pass Animated GLSL Fresnel & Voronoi Caustics Water Surface (60 FPS smooth — no double-scene render!)
     this.pondMat = createRealisticWaterMaterial({
       deepColor: 0x16383a,
       shallowColor: 0x3b7670,
@@ -1877,7 +1994,7 @@ export class CollegeCampus {
       opacity: 0.94,
       waveScale: 1.05
     });
-    const water = new THREE.Mesh(new THREE.CircleGeometry(5.95, 48), this.pondMat);
+    const water = new THREE.Mesh(new THREE.CircleGeometry(5.95, 36), this.pondMat);
     water.rotation.x = -Math.PI / 2;
     water.position.set(px, 0.31, pz);
     this.group.add(water);
@@ -1903,6 +2020,399 @@ export class CollegeCampus {
       onInteract
     };
     this.interactables.push(this.pondInteract);
+  }
+
+  private buildExpandedCampusBuildings(callbacks: CampusCallbacks): void {
+    const creamMat = new THREE.MeshStandardMaterial({ map: this.textures.plasterCream, roughness: 0.9 });
+    const ochreMat = new THREE.MeshStandardMaterial({ map: this.textures.plasterOchre, roughness: 0.88 });
+    const terraMat = new THREE.MeshStandardMaterial({ map: this.textures.terracotta, roughness: 0.85 });
+    const dadoMat = new THREE.MeshStandardMaterial({ map: this.textures.dadoTeal, roughness: 0.78 });
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x2a3038, roughness: 0.5, metalness: 0.65 });
+    const doorWoodMat = new THREE.MeshStandardMaterial({ color: 0x2a1c17, roughness: 0.75 });
+
+    const makeWingSign = (title: string, sub: string, bg: string): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 512;
+      c.height = 128;
+      const ctx = c.getContext('2d')!;
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, 512, 128);
+      ctx.strokeStyle = '#d4aa62';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(8, 8, 496, 112);
+      ctx.fillStyle = '#f8ecd4';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 34px Georgia, serif';
+      ctx.fillText(title, 256, 62);
+      ctx.fillStyle = '#e0b872';
+      ctx.font = '600 18px sans-serif';
+      ctx.fillText(sub, 256, 98);
+      const t = new THREE.CanvasTexture(c);
+      t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    };
+
+    const addMultiStoryBlock = (cfg: {
+      id: string;
+      x: number;
+      z: number;
+      w: number;
+      h: number;
+      d: number;
+      faceDir: 'east' | 'west' | 'south';
+      title: string;
+      sub: string;
+      signBg: string;
+      bodyMat: THREE.Material;
+    }) => {
+      const b = new THREE.Group();
+      b.position.set(cfg.x, 0, cfg.z);
+
+      const main = new THREE.Mesh(new THREE.BoxGeometry(cfg.w, cfg.h, cfg.d), cfg.bodyMat);
+      main.position.y = cfg.h * 0.5;
+      main.castShadow = true;
+      main.receiveShadow = true;
+      b.add(main);
+
+      // Lower dado band & terracotta roof cornice
+      const dado = new THREE.Mesh(new THREE.BoxGeometry(cfg.w + 0.14, 1.4, cfg.d + 0.14), dadoMat);
+      dado.position.y = 0.7;
+      b.add(dado);
+
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(cfg.w + 0.9, 0.55, cfg.d + 0.9), terraMat);
+      roof.position.y = cfg.h + 0.22;
+      roof.castShadow = true;
+      b.add(roof);
+
+      // Multi-story framed windows (glowing selectively in Dusk / Horror Night!)
+      const floors = Math.max(2, Math.floor(cfg.h / 3.8));
+      const span = cfg.faceDir === 'south' ? cfg.w : cfg.d;
+      const cols = Math.max(3, Math.floor((span - 3) / 3.6));
+      for (let f = 0; f < floors; f++) {
+        const wy = 2.4 + f * 3.5;
+        for (let c = 0; c < cols; c++) {
+          const offset = -((cols - 1) * 0.5) * 3.4 + c * 3.4;
+          const winMat = new THREE.MeshStandardMaterial({
+            color: 0x223340,
+            roughness: 0.22,
+            metalness: 0.45
+          });
+          this.upperWindowMats.push(winMat);
+          const win = new THREE.Mesh(new THREE.BoxGeometry(1.65, 1.55, 0.14), winMat);
+          if (cfg.faceDir === 'south') {
+            win.position.set(offset, wy, cfg.d * 0.5 + 0.04);
+          } else if (cfg.faceDir === 'east') {
+            win.position.set(cfg.w * 0.5 + 0.04, wy, offset);
+            win.rotation.y = Math.PI / 2;
+          } else {
+            win.position.set(-cfg.w * 0.5 - 0.04, wy, offset);
+            win.rotation.y = -Math.PI / 2;
+          }
+          b.add(win);
+        }
+      }
+
+      // Pillared Entrance Porch & Illuminated Signboard
+      const signTex = makeWingSign(cfg.title, cfg.sub, cfg.signBg);
+      const signMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(6.8, 1.45, 0.16),
+        new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.5 })
+      );
+      const porchRoof = new THREE.Mesh(new THREE.BoxGeometry(7.6, 0.35, 3.2), terraMat);
+      if (cfg.faceDir === 'south') {
+        porchRoof.position.set(0, 3.8, cfg.d * 0.5 + 1.5);
+        signMesh.position.set(0, 4.7, cfg.d * 0.5 + 1.55);
+        [-3.2, 3.2].forEach((px) => {
+          const p = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.8, 0.45), creamMat);
+          p.position.set(px, 1.9, cfg.d * 0.5 + 2.8);
+          b.add(p);
+        });
+        this.addPointLightFixture(cfg.x, 3.5, cfg.z + cfg.d * 0.5 + 2.2, 0xffd292, 9.0, 18, true);
+      } else if (cfg.faceDir === 'east') {
+        porchRoof.rotation.y = Math.PI / 2;
+        porchRoof.position.set(cfg.w * 0.5 + 1.5, 3.8, 0);
+        signMesh.rotation.y = Math.PI / 2;
+        signMesh.position.set(cfg.w * 0.5 + 1.55, 4.7, 0);
+        [-3.2, 3.2].forEach((pz) => {
+          const p = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.8, 0.45), creamMat);
+          p.position.set(cfg.w * 0.5 + 2.8, 1.9, pz);
+          b.add(p);
+        });
+        this.addPointLightFixture(cfg.x + cfg.w * 0.5 + 2.2, 3.5, cfg.z, 0xb8ece4, 9.0, 18, true);
+      } else {
+        porchRoof.rotation.y = -Math.PI / 2;
+        porchRoof.position.set(-cfg.w * 0.5 - 1.5, 3.8, 0);
+        signMesh.rotation.y = -Math.PI / 2;
+        signMesh.position.set(-cfg.w * 0.5 - 1.55, 4.7, 0);
+        [-3.2, 3.2].forEach((pz) => {
+          const p = new THREE.Mesh(new THREE.BoxGeometry(0.45, 3.8, 0.45), creamMat);
+          p.position.set(-cfg.w * 0.5 - 2.8, 1.9, pz);
+          b.add(p);
+        });
+        this.addPointLightFixture(cfg.x - cfg.w * 0.5 - 2.2, 3.5, cfg.z, 0xffcf8a, 9.0, 18, true);
+      }
+      b.add(porchRoof, signMesh);
+
+      this.group.add(b);
+      this.collision.addBox(cfg.id, cfg.x, cfg.h * 0.5, cfg.z, cfg.w + 0.4, cfg.h, cfg.d + 0.4);
+    };
+
+    // 1. WEST SCIENCE & ENGINEERING LAB BLOCK (3-story)
+    addMultiStoryBlock({
+      id: 'bldg_science_lab',
+      x: -44,
+      z: -10,
+      w: 16,
+      h: 11.4,
+      d: 22,
+      faceDir: 'east',
+      title: 'SCIENCE & LAB BLOCK',
+      sub: 'PHYSICS • CHEMISTRY • MECHANICAL',
+      signBg: '#19303b',
+      bodyMat: creamMat
+    });
+    const labDoor = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.8, 2.1), doorWoodMat);
+    labDoor.position.set(-35.9, 1.4, -10);
+    this.group.add(labDoor);
+    this.addInteractableMarker(-33.6, 2.1, -10);
+    this.interactables.push({
+      id: 'enter_campus_lab',
+      label: 'Enter Science & Lab Block (B-12)',
+      position: { x: -33.6, y: 1.1, z: -10 },
+      radius: 3.4,
+      enabled: true,
+      onInteract: callbacks.onEnterScienceLab
+    });
+
+    // 2. EAST CENTRAL LIBRARY & AUDITORIUM BUILDING (3-story)
+    addMultiStoryBlock({
+      id: 'bldg_central_library',
+      x: 44,
+      z: -10,
+      w: 16,
+      h: 12.2,
+      d: 22,
+      faceDir: 'west',
+      title: 'CENTRAL LIBRARY',
+      sub: 'READING HALL • MAIN AUDITORIUM',
+      signBg: '#3b1f22',
+      bodyMat: ochreMat
+    });
+    const libDoorMain = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.8, 2.1), doorWoodMat);
+    libDoorMain.position.set(35.9, 1.4, -10);
+    this.group.add(libDoorMain);
+    this.addInteractableMarker(33.6, 2.1, -10);
+    this.interactables.push({
+      id: 'enter_campus_library',
+      label: 'Enter Central Library (Grand Reading Hall)',
+      position: { x: 33.6, y: 1.1, z: -10 },
+      radius: 3.4,
+      enabled: true,
+      onInteract: callbacks.onEnterCentralLibrary
+    });
+
+    // 3. NORTH-WEST STUDENT HOSTEL WING A & B (3-story)
+    addMultiStoryBlock({
+      id: 'bldg_hostel_wing',
+      x: -34,
+      z: -41,
+      w: 24,
+      h: 11.0,
+      d: 12,
+      faceDir: 'south',
+      title: 'STUDENT HOSTEL BLOCK',
+      sub: 'WING A & WING B • CURFEW 10:00 PM',
+      signBg: '#2c241d',
+      bodyMat: creamMat
+    });
+    const hostelDoor = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.8, 0.18), doorWoodMat);
+    hostelDoor.position.set(-34, 1.4, -34.9);
+    this.group.add(hostelDoor);
+    this.addInteractableMarker(-34, 2.1, -32.6);
+    this.interactables.push({
+      id: 'enter_campus_hostel',
+      label: 'Enter Student Hostel Block (Wing A • Room 204)',
+      position: { x: -34, y: 1.1, z: -32.6 },
+      radius: 3.4,
+      enabled: true,
+      onInteract: callbacks.onEnterHostelBlock
+    });
+
+    // 4. NORTH-EAST EXAMINATION & ADMINISTRATIVE TOWER (3-story)
+    addMultiStoryBlock({
+      id: 'bldg_admin_exam',
+      x: 34,
+      z: -41,
+      w: 24,
+      h: 11.8,
+      d: 12,
+      faceDir: 'south',
+      title: 'EXAM & ADMIN BLOCK',
+      sub: 'REGISTRAR • EXAMINATION HALLS',
+      signBg: '#1e2536',
+      bodyMat: ochreMat
+    });
+    const adminDoor = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.8, 0.18), doorWoodMat);
+    adminDoor.position.set(34, 1.4, -34.9);
+    this.group.add(adminDoor);
+    this.addInteractableMarker(34, 2.1, -32.6);
+    this.interactables.push({
+      id: 'enter_campus_admin',
+      label: 'Enter Exam & Admin Block (Registrar Vault)',
+      position: { x: 34, y: 1.1, z: -32.6 },
+      radius: 3.4,
+      enabled: true,
+      onInteract: callbacks.onEnterAdminBlock
+    });
+
+    // 5. CENTRAL BACK QUADRANGLE — CAMPUS BASKETBALL / SPORTS COURT (x = 0, z = -34)
+    const court = new THREE.Mesh(
+      new THREE.BoxGeometry(17.5, 0.08, 12.5),
+      new THREE.MeshStandardMaterial({ color: 0x2a4d64, roughness: 0.78 })
+    );
+    court.position.set(0, 0.04, -34);
+    court.receiveShadow = true;
+    this.group.add(court);
+
+    const keyPaint = new THREE.Mesh(
+      new THREE.BoxGeometry(16.6, 0.09, 11.6),
+      new THREE.MeshStandardMaterial({ color: 0x8b4434, roughness: 0.82 })
+    );
+    keyPaint.position.set(0, 0.042, -34);
+    this.group.add(keyPaint);
+
+    const centerCircle = new THREE.Mesh(
+      new THREE.RingGeometry(1.5, 1.72, 28),
+      new THREE.MeshBasicMaterial({ color: 0xf4efe4, side: THREE.DoubleSide })
+    );
+    centerCircle.rotation.x = -Math.PI / 2;
+    centerCircle.position.set(0, 0.095, -34);
+    this.group.add(centerCircle);
+
+    // Basketball Hoops at West & East ends of court
+    [-8.6, 8.6].forEach((hx, i) => {
+      const side = i === 0 ? 1 : -1;
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 3.6, 10), metalMat);
+      pole.position.set(hx, 1.8, -34);
+      this.group.add(pole);
+      const board = new THREE.Mesh(
+        new THREE.BoxGeometry(0.1, 1.1, 1.65),
+        new THREE.MeshStandardMaterial({ color: 0xf2f4f6, roughness: 0.3 })
+      );
+      board.position.set(hx + side * 0.4, 3.25, -34);
+      this.group.add(board);
+      const rim = new THREE.Mesh(
+        new THREE.TorusGeometry(0.28, 0.03, 8, 16),
+        new THREE.MeshStandardMaterial({ color: 0xd94826, metalness: 0.7, roughness: 0.35 })
+      );
+      rim.rotation.x = Math.PI / 2;
+      rim.position.set(hx + side * 0.72, 2.95, -34);
+      this.group.add(rim);
+      this.collision.addBox(`hoop_${i}`, hx, 1.8, -34, 0.5, 3.6, 0.5);
+    });
+
+    // Concrete Spectator Bleachers overlooking Basketball Court
+    for (let step = 0; step < 3; step++) {
+      const bench = new THREE.Mesh(
+        new THREE.BoxGeometry(12.0, 0.42, 0.75),
+        new THREE.MeshStandardMaterial({ color: 0xa69f92, roughness: 0.88 })
+      );
+      bench.position.set(0, 0.21 + step * 0.42, -41.5 - step * 0.78);
+      bench.castShadow = true;
+      bench.receiveShadow = true;
+      this.group.add(bench);
+    }
+    this.collision.addBox('court_bleachers', 0, 0.8, -42.3, 12.2, 1.6, 2.6);
+
+    // Basketball Court Story Secret: Abandoned orange basketball & scratched message beneath bleachers!
+    const bball = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 12, 10),
+      new THREE.MeshStandardMaterial({ color: 0xd96426, roughness: 0.72 })
+    );
+    bball.position.set(0.8, 0.22, -40.2);
+    this.group.add(bball);
+    this.addInteractableMarker(0.8, 1.15, -40.2);
+    this.interactables.push({
+      id: 'inspect_court_secret',
+      label: 'Inspect Scratched Message & Wristband',
+      position: { x: 0.8, y: 0.9, z: -39.6 },
+      radius: 3.1,
+      enabled: true,
+      onInteract: callbacks.onInspectCourtSecret
+    });
+
+    // Tall Sports Court Floodlight Poles
+    [
+      [-10.5, -27.2],
+      [10.5, -27.2],
+      [-10.5, -40.8],
+      [10.5, -40.8]
+    ].forEach(([fx, fz], idx) => {
+      const p = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.14, 7.2, 8), metalMat);
+      p.position.set(fx, 3.6, fz);
+      this.group.add(p);
+      this.addPointLightFixture(fx, 7.1, fz, 0xd8ecff, 11.0, 24, idx % 2 === 0);
+      this.collision.addBox(`flood_${idx}`, fx, 3.6, fz, 0.4, 7.2, 0.4);
+    });
+
+    // 6. STUDENT TWO-WHEELER & CYCLE PARKING SHED (East Lawn: x = 35, z = 12.5)
+    const shedRoof = new THREE.Mesh(
+      new THREE.BoxGeometry(14.5, 0.16, 6.2),
+      new THREE.MeshStandardMaterial({ color: 0x3b4852, roughness: 0.6, metalness: 0.45 })
+    );
+    shedRoof.position.set(35, 2.95, 12.5);
+    shedRoof.castShadow = true;
+    this.group.add(shedRoof);
+    [-6.6, 0, 6.6].forEach((ox) => {
+      [-2.6, 2.6].forEach((oz) => {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.08, 2.95, 8), metalMat);
+        post.position.set(35 + ox, 1.48, 12.5 + oz);
+        this.group.add(post);
+      });
+    });
+    // Parked Student Scooters / Cycles under the shed!
+    const scooterCols = [0x9e2b2b, 0x26486e, 0xd8d6d0, 0x24262c, 0x32624a, 0xc47e32];
+    for (let i = 0; i < 8; i++) {
+      const sx = 29.4 + i * 1.55;
+      const sc = new THREE.Group();
+      sc.position.set(sx, 0, 12.5);
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(0.42, 0.65, 1.35),
+        new THREE.MeshStandardMaterial({ color: scooterCols[i % scooterCols.length], roughness: 0.32, metalness: 0.5 })
+      );
+      body.position.y = 0.58;
+      body.castShadow = true;
+      sc.add(body);
+      [-0.48, 0.48].forEach((wz) => {
+        const wheel = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.24, 0.24, 0.12, 12),
+          new THREE.MeshStandardMaterial({ color: 0x16181c, roughness: 0.85 })
+        );
+        wheel.rotation.z = Math.PI / 2;
+        wheel.position.set(0, 0.24, wz);
+        sc.add(wheel);
+      });
+      this.group.add(sc);
+    }
+    this.collision.addBox('parking_shed', 35, 1.2, 12.5, 14.2, 2.5, 5.4);
+
+    // Scooter Parking Story Secret: Abandoned Dusty Scooter #8 (Plate WB-047) with Pond Lotus!
+    const lotusGlow = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.14, 0),
+      new THREE.MeshBasicMaterial({ color: 0x68f0ff })
+    );
+    lotusGlow.position.set(40.25, 1.5, 12.5);
+    lotusGlow.userData.baseY = 1.5;
+    this.group.add(lotusGlow);
+    this.markerMeshes.push(lotusGlow);
+    this.interactables.push({
+      id: 'inspect_parking_secret',
+      label: 'Inspect Abandoned Scooter (Plate WB-047)',
+      position: { x: 40.3, y: 1.0, z: 15.6 },
+      radius: 3.2,
+      enabled: true,
+      onInteract: callbacks.onInspectParkingSecret
+    });
   }
 
   private buildCampusRealismDetails(): void {
@@ -1991,7 +2501,23 @@ export class CollegeCampus {
       { x: -12.6, z: 7.4, s: 0.9 },
       { x: 11.4, z: 1.8, s: 0.95 },
       { x: -21.2, z: 12.0, s: 0.85 },
-      { x: 23.0, z: 2.2, s: 0.95 }
+      { x: 23.0, z: 2.2, s: 0.95 },
+      // Lush trees framing the expanded campus perimeter, back quadrangle & outer blocks
+      { x: -34.5, z: 14.8, s: 1.35 },
+      { x: -46.5, z: 13.5, s: 1.25 },
+      { x: -51.0, z: 4.5, s: 1.18 },
+      { x: 47.5, z: 13.8, s: 1.3 },
+      { x: 51.5, z: 4.2, s: 1.2 },
+      { x: -51.5, z: -26.5, s: 1.32 },
+      { x: 51.5, z: -26.5, s: 1.28 },
+      { x: -16.8, z: -26.2, s: 1.05 },
+      { x: 16.8, z: -26.2, s: 1.08 },
+      { x: -16.8, z: -43.5, s: 1.22 },
+      { x: 16.8, z: -43.5, s: 1.2 },
+      { x: -46.5, z: -44.0, s: 1.3 },
+      { x: 46.5, z: -44.0, s: 1.25 },
+      { x: -30.5, z: 27.5, s: 1.15 },
+      { x: 30.5, z: 27.5, s: 1.15 }
     ];
 
     positions.forEach((t, idx) => {

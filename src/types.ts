@@ -18,7 +18,11 @@ export type SceneId =
   | 'theatre_workshop'
   | 'infinite_library'
   | 'admin_tower'
-  | 'final_nightmare';
+  | 'final_nightmare'
+  | 'campus_lab'
+  | 'campus_hostel'
+  | 'campus_admin'
+  | 'campus_library';
 
 export type GameMode = 'menu' | 'playing' | 'dialogue' | 'paused' | 'cinematic' | 'gameover' | 'ending';
 
@@ -48,6 +52,12 @@ export type NightmareBossId =
   | 'headmaster'
   | 'the_one_waiting';
 
+export type CampusBossId =
+  | 'lab_specimen'
+  | 'curfew_shadow'
+  | 'archive_auditor'
+  | 'silent_librarian';
+
 export interface PlayerUpgrades {
   echoSenseUpgraded: boolean;
   staminaUpgraded: boolean;
@@ -59,7 +69,7 @@ export interface PlayerUpgrades {
 
 export interface BossHudState {
   visible: boolean;
-  id: BossId | NightmareBossId;
+  id: BossId | NightmareBossId | CampusBossId;
   name: string;
   title: string;
   hp: number;

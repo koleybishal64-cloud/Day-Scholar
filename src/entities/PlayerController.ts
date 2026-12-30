@@ -75,24 +75,21 @@ export class PlayerController {
     this.bodyPivot.rotation.y = this.facingYaw;
     scene.add(this.root);
 
-    // Realistic shadow-casting tungsten LED flashlight + soft volumetric dust beam cone
+    // Crisp handheld LED flashlight + soft volumetric dust beam cone (no extra shadow pass for max 60 FPS!)
     this.flashlight = new THREE.SpotLight(0xfff0d4, 0, 32, Math.PI * 0.24, 0.52, 1.35);
-    this.flashlight.castShadow = true;
-    this.flashlight.shadow.mapSize.set(1024, 1024);
-    this.flashlight.shadow.camera.near = 0.4;
-    this.flashlight.shadow.camera.far = 30;
-    this.flashlight.shadow.bias = -0.0005;
+    this.flashlight.castShadow = false;
     scene.add(this.flashlight);
     scene.add(this.flashlightTarget);
     this.flashlight.target = this.flashlightTarget;
 
-    this.flashlightBeam = createVolumetricCone(0xffe9c2, 1.9, 8.2, 0.055);
+    this.flashlightBeam = createVolumetricCone(0xffe9c2, 1.9, 8.2, 0.055, true);
     this.flashlightBeam.visible = false;
     scene.add(this.flashlightBeam);
   }
 
-  public setFlashlightShadows(enabled: boolean): void {
-    this.flashlight.castShadow = enabled;
+  public setFlashlightShadows(_enabled: boolean): void {
+    // Kept false for smooth 60 FPS without double shadow-map overhead
+    this.flashlight.castShadow = false;
   }
 
   public setState(x: number, y: number, z: number, yaw: number): void {
@@ -139,7 +136,6 @@ export class PlayerController {
       camera,
       sensitivity,
       invertY,
-      cameraMotion = true,
       atmosphere,
       allowControl
     } = ctx;
@@ -235,8 +231,8 @@ export class PlayerController {
       this.isGrounded = false;
     }
 
-    this.position.x = THREE.MathUtils.clamp(this.position.x, -34, 34);
-    this.position.z = THREE.MathUtils.clamp(this.position.z, -28, 30);
+    this.position.x = THREE.MathUtils.clamp(this.position.x, -56, 56);
+    this.position.z = THREE.MathUtils.clamp(this.position.z, -48, 28);
 
     // 4. Sync transforms & animate Dev
     this.root.position.copy(this.position);
@@ -272,31 +268,15 @@ export class PlayerController {
       this.flashlightBeam.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), aimDir);
     }
 
-    // 6. Smooth cinematic third-person camera with head-bob, turn banking & collision pullback
+    // 6. Rock-steady, silky-smooth third-person camera (zero shake, zero tremor, zero head-bob!)
     const desired = this.computeDesiredCamera();
     const safePos = collision.clipCameraRay(desired.look, desired.pos, 0.32);
-    const smooth = Math.min(1, dt * 10.5);
+    const smooth = Math.min(1, dt * 11.5);
     this.cameraCurrentPos.lerp(safePos, smooth);
-    this.cameraCurrentLook.lerp(desired.look, Math.min(1, dt * 13.5));
+    this.cameraCurrentLook.lerp(desired.look, Math.min(1, dt * 14.0));
 
-    let bobY = 0;
-    let bobX = 0;
-    if (cameraMotion && isMoving && this.isGrounded) {
-      const amp = this.isSprinting ? 0.048 : this.isCrouching ? 0.014 : 0.025;
-      bobY = Math.abs(Math.cos(this.walkCycle)) * amp;
-      bobX = Math.sin(this.walkCycle) * amp * 0.45;
-    }
-    const stressShake = cameraMotion && atmosphere === 'horror' ? 0.008 + (this.stats.stress / 100) * 0.007 : 0;
-
-    camera.position.set(
-      this.cameraCurrentPos.x + bobX + (stressShake ? Math.sin(elapsed * 19.3) * stressShake : 0),
-      this.cameraCurrentPos.y + bobY + (stressShake ? Math.cos(elapsed * 23.1) * stressShake : 0),
-      this.cameraCurrentPos.z
-    );
+    camera.position.copy(this.cameraCurrentPos);
     camera.lookAt(this.cameraCurrentLook);
-    if (cameraMotion) {
-      camera.rotation.z += this.turnVelocity * 0.35 + (isInjured ? Math.sin(elapsed * 3.2) * 0.018 : 0);
-    }
 
     const targetFov = this.isSprinting && isMoving ? 59 : this.isCrouching ? 50 : 54;
     if (Math.abs(camera.fov - targetFov) > 0.05) {

@@ -40,9 +40,12 @@ function seededRandom(seed: number): () => number {
 export interface PbrDetailMaps {
   plasterNormal: THREE.CanvasTexture;
   plasterRoughness: THREE.CanvasTexture;
+  plasterAO: THREE.CanvasTexture;
   woodNormal: THREE.CanvasTexture;
+  woodAO: THREE.CanvasTexture;
   tileNormal: THREE.CanvasTexture;
   tileRoughness: THREE.CanvasTexture;
+  tileAO: THREE.CanvasTexture;
   metalRoughness: THREE.CanvasTexture;
   dispose: () => void;
 }
@@ -583,34 +586,47 @@ function makeWaterTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Generates Sobel normal maps and weathered roughness maps on-the-fly for AAA PBR lighting.
+ * Generates high-resolution 512x512 Sobel Normal maps, Roughness maps,
+ * and crevice Ambient Occlusion (AO) maps for AAA PBR lighting.
  */
 export function createSharedPbrMaps(): PbrDetailMaps {
-  const plasterH = buildHeightCanvas(256, 303, 'plaster');
-  const tileH = buildHeightCanvas(256, 409, 'tile');
-  const woodH = buildHeightCanvas(256, 521, 'wood');
-  const metalR = buildRoughnessCanvas(256, 617, 75, 165);
+  const plasterH = buildHeightCanvas(512, 303, 'plaster');
+  const tileH = buildHeightCanvas(512, 409, 'tile');
+  const woodH = buildHeightCanvas(512, 521, 'wood');
+  const metalR = buildRoughnessCanvas(512, 617, 65, 165);
 
-  const plasterNormal = configureRepeat(heightToNormalTexture(plasterH, 2.2), 3, 3, false);
-  const plasterRoughness = configureRepeat(heightToRoughnessTexture(plasterH, 165, 245), 3, 3, false);
-  const tileNormal = configureRepeat(heightToNormalTexture(tileH, 2.6), 4, 4, false);
-  const tileRoughness = configureRepeat(heightToRoughnessTexture(tileH, 85, 195), 4, 4, false);
-  const woodNormal = configureRepeat(heightToNormalTexture(woodH, 2.0), 2, 2, false);
+  const plasterNormal = configureRepeat(heightToNormalTexture(plasterH, 2.8), 3, 3, false);
+  const plasterRoughness = configureRepeat(heightToRoughnessTexture(plasterH, 160, 245), 3, 3, false);
+  const plasterAO = configureRepeat(heightToAoTexture(plasterH, 0.48), 3, 3, false);
+
+  const tileNormal = configureRepeat(heightToNormalTexture(tileH, 3.2), 4, 4, false);
+  const tileRoughness = configureRepeat(heightToRoughnessTexture(tileH, 72, 185), 4, 4, false);
+  const tileAO = configureRepeat(heightToAoTexture(tileH, 0.38), 4, 4, false);
+
+  const woodNormal = configureRepeat(heightToNormalTexture(woodH, 2.5), 2, 2, false);
+  const woodAO = configureRepeat(heightToAoTexture(woodH, 0.52), 2, 2, false);
+
   const metalRoughness = configureRepeat(new THREE.CanvasTexture(metalR), 2, 2, false);
 
   return {
     plasterNormal,
     plasterRoughness,
+    plasterAO,
     woodNormal,
+    woodAO,
     tileNormal,
     tileRoughness,
+    tileAO,
     metalRoughness,
     dispose: () => {
       plasterNormal.dispose();
       plasterRoughness.dispose();
+      plasterAO.dispose();
       woodNormal.dispose();
+      woodAO.dispose();
       tileNormal.dispose();
       tileRoughness.dispose();
+      tileAO.dispose();
       metalRoughness.dispose();
     }
   };
@@ -736,6 +752,44 @@ function heightToRoughnessTexture(
     dst[i * 4 + 1] = v;
     dst[i * 4 + 2] = v;
     dst[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  return new THREE.CanvasTexture(canvas);
+}
+
+/**
+ * Generates crevice Ambient Occlusion (AO) maps from height cavities so tile grout,
+ * wall cracks, and wood grain recesses darken physically under indirect light.
+ */
+function heightToAoTexture(heightCanvas: HTMLCanvasElement, minBrightness: number): THREE.CanvasTexture {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const src = heightCanvas.getContext('2d')!.getImageData(0, 0, w, h).data;
+  const { canvas, ctx } = createCanvas(w, h);
+  const out = ctx.createImageData(w, h);
+  const dst = out.data;
+
+  const sample = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return src[(wy * w + wx) * 4] / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = sample(x, y);
+      const avgNeighbors =
+        (sample(x - 2, y) + sample(x + 2, y) + sample(x, y - 2) + sample(x, y + 2)) * 0.25;
+      // Deeper crevices than surroundings get stronger AO darkening
+      const cavity = Math.max(0, avgNeighbors - c) * 2.4;
+      const ao = Math.max(minBrightness, Math.min(1.0, (0.65 + c * 0.35) - cavity));
+      const v = Math.round(ao * 255);
+      const idx = (y * w + x) * 4;
+      dst[idx] = v;
+      dst[idx + 1] = v;
+      dst[idx + 2] = v;
+      dst[idx + 3] = 255;
+    }
   }
   ctx.putImageData(out, 0, 0);
   return new THREE.CanvasTexture(canvas);

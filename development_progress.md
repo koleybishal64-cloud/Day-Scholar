@@ -81,8 +81,25 @@
 - [x] **GLSL Animated Fresnel Water Shader (`src/core/WaterShader.ts`):** Upgraded the College Pond (`CollegeCampus.ts`), Flooded Science Lab (`FloodedLabScene.ts`), and Final Nightmare Pond Mirror (`FinalNightmareScene.ts`) with multi-octave animated wave normals, Schlick Fresnel sky/moon reflections, depth color absorption, interactive proximity ripples around Dev, ritual distortion rings, and crackling electric water arcs
 - [x] **All 7 Boss Arenas & Campus Realism Pass:** Volumetric spotlights & dust shafts, glossy rain-soaked puddles, night rain curtains, fluorescent tube housings, overhead industrial conduit pipes, electrical switchboards, and scattered floor papers
 - [x] **Expanded Graphics Settings Menu (`src/core/SettingsManager.ts`, `src/ui/UIManager.ts`):** Presets (`Low`/`Medium`/`High`/`Ultra`), Render Scale (`60%–125%`), Shadow Quality (`Off`–`Ultra` + Flashlight Shadows), Post-Processing toggle, Bloom toggle, Fog/Atmosphere Quality, View Distance (`75m–180m`), and Camera Motion toggle
+- [x] **Expanded Sprawling Campus (`src/environments/CollegeCampus.ts`, `src/entities/NpcActor.ts`, `src/entities/PlayerController.ts`):**
+  - Tripled explorable campus grounds (`116m × 70m` perimeter) with 5 new 3-story college buildings (**Science & Lab Block**, **Central Library & Auditorium**, **Student Hostel Block**, **Exam & Admin Block**), a **Back Quadrangle Basketball Court** with hoops, bleachers & floodlights, **Student Two-Wheeler Parking Shed**, 25 lush trees, and wide connecting paved avenues
+  - Added **36 new students** (26 bustling campus crowd students + **10 animated walking students** strolling real campus pathways), all vanishing eerily when Horror Night begins!
 - [x] **Studio-Grade Realistic Sound Engine (`src/core/AudioManager.ts`):**
   - Master `DynamicsCompressorNode` + procedural **Stereo Convolution Reverb** (`ConvolverNode` concrete hall/corridor IR) with per-scene room acoustic wet sends
   - **Pink-Noise Stereo Rain**, **Distant Rolling Thunder**, **50Hz Fluorescent Tube Buzz**, **Echoing Water Drips**, **Vocal-Formant Stereo Whispers**, and **High-Stress Ragged Breathing**
   - **3-Layer Stereo Footsteps** (heel sub-thump + surface grit + wet rain-puddle splash + cloth rustle + L/R ear pan + hall echo)
   - Authentic mechanical 2-stage flashlight click-clack, FM stick-slip door creak + latch, inharmonic brass school bell, tumbling brass lock pins, visceral impact + tinnitus damage hit, cascading glass shards, and cinema horror brass braaams
+
+
+## Campus Building Chronicles & Smooth 60 FPS Upgrade (Completed)
+- **Performance & Zero-Shake Polish:**
+  - Removed all camera shaking, walking head-bob, stress tremor, turn banking, and boss-hit shake (`PlayerController.ts`, `Game.ts`).
+  - Trimmed extra background campus students to 12 balanced students (8 stationary + 4 strolling) while preserving all core story NPCs and expanded buildings.
+  - Removed double-scene-rendering `Reflector` passes, per-limb NPC shadow casting, and extra flashlight shadow pass; capped High pixel ratio to 1.0 and moved Bloom to half-resolution.
+- **Every Campus Building Now Has Its Own Enterable 3D Story, Puzzle, Mini-Boss & Main-Story Connection:**
+  - **Science & Lab Block (B-12):** Enterable cold-cyan lab (`campus_lab`), 2 Lab Logs, Oscilloscope Resonance Puzzle (`47.0 Hz`), playable mini-boss **Echo-047 (The Lab Specimen)** with 2 Lab Grounding Switches, Reward: *Pond Resonance Vial (+15 Max Health)*.
+  - **Student Hostel Block (Wing A • Room 204):** Enterable hostel corridor (`campus_hostel`), 3 Curfew Clues, Room 204 Curfew Lockbox Puzzle (`6-3-0`), usable Steel Wardrobe hiding spots, playable mini-boss **The Curfew Shadow** with 3 Hallway Light Breakers, Reward: *Raghav's Hostel Diary (+20 Max Stamina)*.
+  - **Exam & Admin Block (Registrar Vault):** Enterable registrar & exam hall (`campus_admin`), 3 Attendance Ledgers, HOD Vault Cipher Puzzle (`ROLL 047 • 6:30 PM • ATTENDANCE MARKED`), playable mini-boss **The Archive Auditor** with 3 Cursed Crimson Ledgers, Reward: *Redacted Roll 047 Dossier (-30% Stress Gain)*.
+  - **Central Library (Grand Reading Hall):** Enterable mahogany reading hall (`campus_library`), 3 Golden Folios, PIT College True Timeline Puzzle, sound-sensitive playable mini-boss **The Silent Librarian** (crouch `[C]` to stay quiet!) with 3 Brass Reading Lamps, Reward: *Aria's Velvet Bookmark (Faster Ability Cooldowns)*.
+  - **Outdoor Campus Secrets:** Scratched Bleacher Message & Kunal's Wristband at the **Basketball Court**, and Abandoned Dusty Scooter (`Plate WB-047`) with a damp Pond Lotus inside the helmet at the **Student Parking Shed**.
+  - **Grand Campus Secret:** Clearing all 4 building guardians triggers Aria's *True Memory Resonance* revelation (`+30 Max Health` total + full heal + main-story payoff connecting Roll 047 / Raghav Sen, Dr. Menon, the 6:30 PM curfew, and the HOD's cover-up).

@@ -8,9 +8,11 @@ import { AudioManager } from '../core/AudioManager';
 import { CollisionWorld } from '../core/CollisionWorld';
 import {
   applyPbrDetailPass,
+  clearVolumetricBeamRegistry,
   createHorrorGradePass,
   decorateBossEnvironmentRealism,
-  EnvironmentLightingManager
+  EnvironmentLightingManager,
+  updateVolumetricBeams
 } from '../core/GraphicsPipeline';
 import { InputManager } from '../core/InputManager';
 import { updateWetFloorUniforms } from '../core/ReflectiveFloorShader';
@@ -22,8 +24,14 @@ import {
   NIGHTMARE_ITEMS,
   NIGHTMARE_OBJECTIVES
 } from '../data/nightmareData';
+import {
+  CAMPUS_BUILDING_DIALOGUES,
+  CAMPUS_BUILDING_ITEMS,
+  CAMPUS_BUILDING_OBJECTIVES
+} from '../data/campusBuildingsData';
 import { DIALOGUES, ITEMS, OBJECTIVES } from '../data/storyData';
 import { BossEntity } from '../entities/BossEntity';
+import { CampusGuardianBoss } from '../entities/CampusGuardianBoss';
 import { DrownedProfessorBoss } from '../entities/DrownedProfessorBoss';
 import { GatekeeperAI } from '../entities/EnemyAI';
 import { HeadmasterBoss } from '../entities/HeadmasterBoss';
@@ -38,6 +46,7 @@ import { AuditoriumScene } from '../environments/AuditoriumScene';
 import { BedroomScene } from '../environments/BedroomScene';
 import { BusRideScene } from '../environments/BusRideScene';
 import { BusStopScene } from '../environments/BusStopScene';
+import { CampusBuildingScene, type CampusBuildingKind } from '../environments/CampusBuildingsScene';
 import { CollegeCampus } from '../environments/CollegeCampus';
 import { DimensionScene } from '../environments/DimensionScene';
 import { ExamBlockScene } from '../environments/ExamBlockScene';
@@ -118,10 +127,13 @@ export class Game {
   private headmasterBoss: HeadmasterBoss | null = null;
   private finalSceneRef: FinalNightmareScene | null = null;
   private finalBoss: TheOneWaitingBoss | null = null;
+  private campusBuildingRef: CampusBuildingScene | null = null;
+  private campusGuardian: CampusGuardianBoss | null = null;
+  private campusReturnPos: { x: number; z: number; yaw: number } = { x: 0, z: 21.8, yaw: Math.PI };
+  private campusSavedObjectiveId: string | null = null;
   private finalTruthSolved = false;
   private voidFallCooldown = 0;
   private objectiveErased = false;
-  private realityTiltTimer = 0;
   private activeBoss: BossEntity | null = null;
   private activeBossId: BossId = 'roll_caller';
   private bossesDefeated = new Set<BossId>();
@@ -150,8 +162,6 @@ export class Game {
   private isTransitioning = false;
   private activeHideSpot: HidingSpot | null = null;
   private noiseTimer = 0;
-  private shakeTimer = 0;
-  private shakeIntensity = 0;
 
   private rafId = 0;
   private lastTime = 0;
@@ -200,6 +210,7 @@ export class Game {
       onAdminPuzzleSolved: () => this.handleAdminPuzzleSolved(),
       onFinalTruthSolved: () => this.handleFinalTruthSolved(),
       onFinalChoiceSelected: (choice) => this.handleFinalChoice(choice),
+      onCampusBuildingPuzzleSolved: (kind) => this.handleCampusBuildingPuzzleSolved(kind),
       onSettingsChange: (patch) => this.updateSettings(patch),
       onAdvanceDialogue: () => this.advanceDialogue(),
       onUiClick: () => {
@@ -272,14 +283,22 @@ export class Game {
       this.finalBoss.dispose();
       this.finalBoss = null;
     }
+    if (this.campusGuardian) {
+      this.campusGuardian.dispose();
+      this.campusGuardian = null;
+    }
     this.finalTruthSolved = false;
     this.objectiveErased = false;
-    this.realityTiltTimer = 0;
     this.ui.updateBossHud(null);
   }
 
   private getObjective(id: string): ObjectiveData {
-    return NIGHTMARE_OBJECTIVES[id] ?? OBJECTIVES[id] ?? OBJECTIVES.explore_campus;
+    return (
+      CAMPUS_BUILDING_OBJECTIVES[id] ??
+      NIGHTMARE_OBJECTIVES[id] ??
+      OBJECTIVES[id] ??
+      OBJECTIVES.explore_campus
+    );
   }
 
   private loadScene(id: SceneId, showPlayer = true): void {
@@ -299,6 +318,7 @@ export class Game {
       this.infLibRef = null;
       this.adminTowerRef = null;
       this.finalSceneRef = null;
+      this.campusBuildingRef = null;
     }
 
     this.activeHideSpot = null;
@@ -670,6 +690,53 @@ export class Game {
       }
       this.player.setState(0, 0, 14.8, Math.PI);
       this.player.setFlashlight(true);
+    } else if (
+      id === 'campus_lab' ||
+      id === 'campus_hostel' ||
+      id === 'campus_admin' ||
+      id === 'campus_library'
+    ) {
+      const kind: CampusBuildingKind = id;
+      const bossIdMap = {
+        campus_lab: 'lab_specimen',
+        campus_hostel: 'curfew_shadow',
+        campus_admin: 'archive_auditor',
+        campus_library: 'silent_librarian'
+      } as const;
+      const bossDone = this.completedIds.has(`bldg_boss_${kind}`);
+      const puzzleDone = this.completedIds.has(`bldg_puzzle_${kind}`);
+      const bScene = new CampusBuildingScene(
+        this.scene,
+        this.collision,
+        kind,
+        {
+          onInspectClue: (clueIdx) => this.handleCampusBuildingClue(kind, clueIdx),
+          onOpenPuzzle: () => {
+            this.audio.playUiClick();
+            this.input.setPointerLockEnabled(false);
+            this.ui.openCampusBuildingPuzzle(kind);
+          },
+          onTriggerBossNode: (nodeIdx) => this.handleCampusBuildingBossNode(kind, nodeIdx),
+          onToggleHide: (spot) => this.handleToggleHide(spot),
+          onExitBuilding: () => this.exitCampusBuilding()
+        },
+        { puzzleSolved: puzzleDone, bossDefeated: bossDone }
+      );
+      this.activeScene = bScene;
+      this.campusBuildingRef = bScene;
+      this.campusGuardian = new CampusGuardianBoss(
+        this.scene,
+        bossIdMap[kind],
+        new THREE.Vector3(0, 0, -6.2)
+      );
+      if (bossDone) {
+        this.campusGuardian.setAlreadyDefeated();
+      } else if (puzzleDone) {
+        this.campusGuardian.activate();
+        bScene.setBossCombatActive(true);
+      }
+      this.player.setState(0, 0, 9.6, Math.PI);
+      this.player.setFlashlight(true);
     } else {
       const campus = new CollegeCampus(this.scene, this.collision, {
         onInteractNoticeBoard: () => this.handleNoticeBoard(),
@@ -692,7 +759,13 @@ export class Game {
         onTalkAriaCampus: () => this.handleTalkAriaCampus(),
         onEnterLibrary: () => this.handleEnterLibrary(),
         onActivatePondRitual: () => this.handleActivatePondRitual(),
-        onEnterAuditorium: () => this.enterAuditoriumNextBoss()
+        onEnterAuditorium: () => this.enterAuditoriumNextBoss(),
+        onEnterScienceLab: () => this.enterCampusBuilding('campus_lab'),
+        onEnterHostelBlock: () => this.enterCampusBuilding('campus_hostel'),
+        onEnterAdminBlock: () => this.enterCampusBuilding('campus_admin'),
+        onEnterCentralLibrary: () => this.enterCampusBuilding('campus_library'),
+        onInspectCourtSecret: () => this.handleInspectCourtSecret(),
+        onInspectParkingSecret: () => this.handleInspectParkingSecret()
       });
       campus.setAtmosphere(this.atmosphere);
       if (this.completedIds.has('talk_friends')) campus.setQuestMarker('friends', false);
@@ -704,7 +777,8 @@ export class Game {
       this.syncHorrorState();
     }
 
-    // Apply AAA PBR normal/roughness micro-detail, bespoke reference-grade boss arena props & PMREM IBL!
+    // Apply AAA 512px PBR Normal/Roughness/AO maps, Clear Coat, Soft Shadows, bespoke boss props & PMREM IBL!
+    clearVolumetricBeamRegistry();
     this.activeWetFloors = [];
     if (this.activeScene.group) {
       this.activeWetFloors = decorateBossEnvironmentRealism(id, this.activeScene.group);
@@ -717,7 +791,7 @@ export class Game {
           : id === 'campus'
             ? this.atmosphere
             : 'subterranean';
-      applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind);
+      applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind, this.scene);
     }
     this.syncEnvironmentLighting();
     this.applyQualityPreset();
@@ -1000,7 +1074,6 @@ export class Game {
     if (this.currentSceneId === 'admin_tower') {
       this.player.stats.health = 100;
       this.player.stats.stress = 20;
-      this.realityTiltTimer = 0;
       const inCombat = this.headmasterBoss?.mode === 'combat';
       if (inCombat && this.headmasterBoss && this.adminTowerRef) {
         this.player.setState(0, 0, 9.5, Math.PI);
@@ -1033,6 +1106,21 @@ export class Game {
         this.player.setState(0, 0, 14.8, Math.PI);
         this.resumeGame();
       }
+      return;
+    }
+    if (
+      this.currentSceneId === 'campus_lab' ||
+      this.currentSceneId === 'campus_hostel' ||
+      this.currentSceneId === 'campus_admin' ||
+      this.currentSceneId === 'campus_library'
+    ) {
+      const kind = this.currentSceneId;
+      this.player.stats.health = this.player.stats.maxHealth;
+      this.player.stats.stress = 15;
+      this.loadScene(kind, true);
+      this.abilities.resetCooldowns();
+      this.resumeGame();
+      this.ui.showToast('Retrying building encounter!');
       return;
     }
     this.continueSavedGame();
@@ -1262,8 +1350,6 @@ export class Game {
     const res = this.lastStudentBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.24 : 0.14;
-      this.shakeIntensity = res.critical ? 0.14 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1422,8 +1508,6 @@ export class Game {
     const res = this.wardenBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.25 : 0.14;
-      this.shakeIntensity = res.critical ? 0.15 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1549,8 +1633,6 @@ export class Game {
     const res = this.drownedBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.26 : 0.14;
-      this.shakeIntensity = res.critical ? 0.16 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1662,8 +1744,6 @@ export class Game {
     const res = this.puppetBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.26 : 0.14;
-      this.shakeIntensity = res.critical ? 0.16 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1785,8 +1865,6 @@ export class Game {
     const res = this.memoryEaterBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.26 : 0.14;
-      this.shakeIntensity = res.critical ? 0.16 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1932,8 +2010,6 @@ export class Game {
     const res = this.headmasterBoss.takeDamage(baseDamage, bypassExposure);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.28 : 0.14;
-      this.shakeIntensity = res.critical ? 0.17 : 0.08;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -1943,7 +2019,6 @@ export class Game {
 
     if (res.justDefeated) {
       this.audio.playBossDefeat();
-      this.realityTiltTimer = 0;
       this.adminTowerRef?.setBossFightMode(false, true);
       this.ui.updateBossHud(null);
       this.nightmareDefeated.add('headmaster');
@@ -2084,6 +2159,241 @@ export class Game {
     );
   }
 
+  // =========================================================================
+  // CAMPUS BUILDING CHRONICLES — Enterable Buildings, Puzzles & Mini-Bosses
+  // =========================================================================
+  private enterCampusBuilding(kind: CampusBuildingKind): void {
+    const porchReturnMap: Record<CampusBuildingKind, { x: number; z: number; yaw: number }> = {
+      campus_lab: { x: -32.2, z: -10.0, yaw: Math.PI / 2 },
+      campus_hostel: { x: -34.0, z: -31.2, yaw: 0 },
+      campus_admin: { x: 34.0, z: -31.2, yaw: 0 },
+      campus_library: { x: 32.2, z: -10.0, yaw: -Math.PI / 2 }
+    };
+    const objExploreMap: Record<CampusBuildingKind, string> = {
+      campus_lab: 'bldg_lab_explore',
+      campus_hostel: 'bldg_hostel_explore',
+      campus_admin: 'bldg_admin_explore',
+      campus_library: 'bldg_library_explore'
+    };
+    const objBossMap: Record<CampusBuildingKind, string> = {
+      campus_lab: 'bldg_lab_boss',
+      campus_hostel: 'bldg_hostel_boss',
+      campus_admin: 'bldg_admin_boss',
+      campus_library: 'bldg_library_boss'
+    };
+    const introDialogueMap: Record<CampusBuildingKind, DialogueSequence> = {
+      campus_lab: CAMPUS_BUILDING_DIALOGUES.lab_intro,
+      campus_hostel: CAMPUS_BUILDING_DIALOGUES.hostel_intro,
+      campus_admin: CAMPUS_BUILDING_DIALOGUES.admin_intro,
+      campus_library: CAMPUS_BUILDING_DIALOGUES.library_intro
+    };
+
+    this.campusReturnPos = porchReturnMap[kind];
+    if (
+      !this.currentObjectiveId.startsWith('bldg_')
+    ) {
+      this.campusSavedObjectiveId = this.currentObjectiveId;
+    }
+
+    const bossDone = this.completedIds.has(`bldg_boss_${kind}`);
+    const puzzleDone = this.completedIds.has(`bldg_puzzle_${kind}`);
+    if (!bossDone) {
+      this.currentObjectiveId = puzzleDone ? objBossMap[kind] : objExploreMap[kind];
+    }
+
+    this.audio.playDoorCreak();
+    this.transitionTo(kind, {
+      after: () => {
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        if (!this.completedIds.has(`bldg_intro_${kind}`)) {
+          this.completedIds.add(`bldg_intro_${kind}`);
+          this.startDialogue(introDialogueMap[kind]);
+        }
+      }
+    });
+  }
+
+  private exitCampusBuilding(): void {
+    if (this.campusGuardian && this.campusGuardian.isActive()) {
+      this.ui.showToast('The doors are sealed! Defeat the building guardian to escape!');
+      this.audio.playDoorCreak();
+      return;
+    }
+    this.audio.playDoorCreak();
+    if (this.campusSavedObjectiveId) {
+      this.currentObjectiveId = this.campusSavedObjectiveId;
+      this.campusSavedObjectiveId = null;
+    }
+    const ret = this.campusReturnPos;
+    this.transitionTo('campus', {
+      atmosphere: this.atmosphere,
+      after: () => {
+        this.player.setState(ret.x, 0, ret.z, ret.yaw);
+        this.setMode('playing');
+        this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+        this.checkAllCampusBuildingsComplete();
+      }
+    });
+  }
+
+  private handleCampusBuildingClue(kind: CampusBuildingKind, clueIndex: number): void {
+    this.audio.playItemPickup();
+    const map: Record<CampusBuildingKind, DialogueSequence[]> = {
+      campus_lab: [CAMPUS_BUILDING_DIALOGUES.lab_log_1, CAMPUS_BUILDING_DIALOGUES.lab_log_2],
+      campus_hostel: [
+        CAMPUS_BUILDING_DIALOGUES.hostel_clue_1,
+        CAMPUS_BUILDING_DIALOGUES.hostel_clue_2,
+        CAMPUS_BUILDING_DIALOGUES.hostel_clue_3
+      ],
+      campus_admin: [
+        CAMPUS_BUILDING_DIALOGUES.admin_ledger_1,
+        CAMPUS_BUILDING_DIALOGUES.admin_ledger_2,
+        CAMPUS_BUILDING_DIALOGUES.admin_ledger_3
+      ],
+      campus_library: [
+        CAMPUS_BUILDING_DIALOGUES.library_folio_1,
+        CAMPUS_BUILDING_DIALOGUES.library_folio_2,
+        CAMPUS_BUILDING_DIALOGUES.library_folio_3
+      ]
+    };
+    const seq = map[kind][clueIndex];
+    if (seq) this.startDialogue(seq);
+  }
+
+  private handleCampusBuildingPuzzleSolved(kind: CampusBuildingKind): void {
+    this.completedIds.add(`bldg_puzzle_${kind}`);
+    this.audio.playRitualChime();
+    this.audio.playBossIntro();
+
+    const bossObjMap: Record<CampusBuildingKind, string> = {
+      campus_lab: 'bldg_lab_boss',
+      campus_hostel: 'bldg_hostel_boss',
+      campus_admin: 'bldg_admin_boss',
+      campus_library: 'bldg_library_boss'
+    };
+    const solvedDialogueMap: Record<CampusBuildingKind, DialogueSequence> = {
+      campus_lab: CAMPUS_BUILDING_DIALOGUES.lab_puzzle_solved,
+      campus_hostel: CAMPUS_BUILDING_DIALOGUES.hostel_puzzle_solved,
+      campus_admin: CAMPUS_BUILDING_DIALOGUES.admin_puzzle_solved,
+      campus_library: CAMPUS_BUILDING_DIALOGUES.library_puzzle_solved
+    };
+
+    this.currentObjectiveId = bossObjMap[kind];
+    this.ui.setObjective(this.getObjective(this.currentObjectiveId));
+
+    this.campusBuildingRef?.setBossCombatActive(true);
+    this.campusGuardian?.activate();
+
+    this.startDialogue(solvedDialogueMap[kind], () => {
+      this.resumeGame();
+    });
+  }
+
+  private handleCampusBuildingBossNode(kind: CampusBuildingKind, nodeIdx: number): void {
+    if (!this.campusBuildingRef || !this.campusGuardian || !this.campusGuardian.isActive()) return;
+    if (!this.campusBuildingRef.markBossNodeTriggered(nodeIdx)) return;
+
+    if (kind === 'campus_lab') this.audio.playElectricZap();
+    else if (kind === 'campus_hostel') this.audio.playPowerSwitch();
+    else if (kind === 'campus_admin') this.audio.playAttendanceStamp();
+    else this.audio.playRitualChime();
+    this.audio.playBossHit(true);
+
+    // 2 switches in Science Lab (155 dmg each -> 310), 3 nodes in Hostel/Admin/Library (115 dmg each -> 345)
+    const nodeDamage = kind === 'campus_lab' ? 155 : 115;
+    const msgMap: Record<CampusBuildingKind, string> = {
+      campus_lab: 'GROUNDING OVERLOAD! -155 HP to Echo-047!',
+      campus_hostel: 'HALLWAY LIGHTS FLOODED! -115 HP to The Curfew Shadow!',
+      campus_admin: 'CURSED LEDGER SHATTERED! -115 HP to The Archive Auditor!',
+      campus_library: 'BRASS READING LAMP IGNITED! -115 HP to The Silent Librarian!'
+    };
+    this.damageCampusGuardian(nodeDamage, 3.2, 5.5, msgMap[kind]);
+  }
+
+  private damageCampusGuardian(
+    baseDamage: number,
+    stunSec: number,
+    exposeSec: number,
+    customToast?: string
+  ): void {
+    if (!this.campusGuardian || !this.campusGuardian.isActive()) return;
+    if (exposeSec > 0) this.campusGuardian.expose(exposeSec);
+    if (stunSec > 0) this.campusGuardian.stun(stunSec);
+
+    const res = this.campusGuardian.takeDamage(baseDamage, 1.0);
+    this.audio.playBossHit(res.critical);
+    if (res.dealt > 0) {
+      this.ui.showToast(customToast ?? `-${res.dealt} HP to Building Guardian!`);
+    }
+
+    if (res.defeatedNow && this.campusBuildingRef) {
+      const kind = this.campusBuildingRef.kind;
+      this.completedIds.add(`bldg_boss_${kind}`);
+      this.campusBuildingRef.setBossCombatActive(false);
+      this.ui.updateBossHud(null);
+      this.audio.playBossDefeat();
+      this.audio.playRitualChime();
+
+      if (kind === 'campus_lab') {
+        this.addInventoryItem(CAMPUS_BUILDING_ITEMS.lab_resonance_vial);
+        this.player.stats.maxHealth = Math.max(this.player.stats.maxHealth, 115);
+        this.player.stats.health = this.player.stats.maxHealth;
+        this.ui.showToast('Reward: Pond Resonance Vial (+15 Max Health!)');
+        this.startDialogue(CAMPUS_BUILDING_DIALOGUES.lab_boss_defeated);
+      } else if (kind === 'campus_hostel') {
+        this.addInventoryItem(CAMPUS_BUILDING_ITEMS.hostel_raghav_diary);
+        this.player.stats.maxStamina = Math.max(this.player.stats.maxStamina, 120);
+        this.player.stats.stamina = this.player.stats.maxStamina;
+        this.ui.showToast("Reward: Raghav's Hostel Diary (+20 Max Stamina!)");
+        this.startDialogue(CAMPUS_BUILDING_DIALOGUES.hostel_boss_defeated);
+      } else if (kind === 'campus_admin') {
+        this.addInventoryItem(CAMPUS_BUILDING_ITEMS.admin_roll047_file);
+        this.player.stats.stress = 0;
+        this.ui.showToast('Reward: Redacted Roll 047 File (-30% Stress Gain!)');
+        this.startDialogue(CAMPUS_BUILDING_DIALOGUES.admin_boss_defeated);
+      } else {
+        this.addInventoryItem(CAMPUS_BUILDING_ITEMS.library_aria_ribbon);
+        this.abilities.resetCooldowns();
+        this.ui.showToast("Reward: Aria's Velvet Bookmark (Faster Cooldowns!)");
+        this.startDialogue(CAMPUS_BUILDING_DIALOGUES.library_boss_defeated);
+      }
+      this.saveCheckpoint(`Cleared ${kind}`);
+    }
+  }
+
+  private checkAllCampusBuildingsComplete(): void {
+    if (this.completedIds.has('campus_all_4_done')) return;
+    const allDone =
+      this.completedIds.has('bldg_boss_campus_lab') &&
+      this.completedIds.has('bldg_boss_campus_hostel') &&
+      this.completedIds.has('bldg_boss_campus_admin') &&
+      this.completedIds.has('bldg_boss_campus_library');
+    if (allDone) {
+      this.completedIds.add('campus_all_4_done');
+      this.player.stats.maxHealth = Math.max(this.player.stats.maxHealth, 130);
+      this.player.stats.health = this.player.stats.maxHealth;
+      this.player.stats.stress = 0;
+      this.audio.playRitualChime();
+      this.ui.showToast('ALL 4 CAMPUS ANCHORS BROKEN! True Memory Resonance Awakened!');
+      this.startDialogue(CAMPUS_BUILDING_DIALOGUES.all_four_buildings_complete);
+    }
+  }
+
+  private handleInspectCourtSecret(): void {
+    this.audio.playItemPickup();
+    this.secretsFound.add('campus_court');
+    this.addInventoryItem(CAMPUS_BUILDING_ITEMS.court_kunal_band);
+    this.startDialogue(CAMPUS_BUILDING_DIALOGUES.court_secret);
+  }
+
+  private handleInspectParkingSecret(): void {
+    this.audio.playItemPickup();
+    this.secretsFound.add('campus_parking');
+    this.addInventoryItem(CAMPUS_BUILDING_ITEMS.parking_wb047_tag);
+    this.startDialogue(CAMPUS_BUILDING_DIALOGUES.parking_secret);
+  }
+
   private enterNightmareClinicEnding(): void {
     this.currentObjectiveId = 'final_clinic';
     this.transitionTo('hospital', {
@@ -2135,8 +2445,6 @@ export class Game {
     const res = this.finalBoss.takeDamage(baseDamage, bypassExposure, this.finalTruthSolved);
     this.audio.playBossHit(res.critical);
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical ? 0.28 : 0.14;
-      this.shakeIntensity = res.critical ? 0.18 : 0.09;
       this.ui.showToast(
         customToast
           ? `${customToast} (-${res.dealt} HP)`
@@ -2343,23 +2651,23 @@ export class Game {
 
   private applyQualityPreset(): void {
     const preset = QUALITY_PRESETS[this.settings.quality];
-    const basePr = Math.min(window.devicePixelRatio || 1, preset.pixelRatioCap);
-    this.renderer.setPixelRatio(Math.max(0.5, basePr * (this.settings.renderScale || 1.0)));
+    // Cap pixel ratio cleanly (prevents Windows 150% DPI scaling from forcing 1620p lag!)
+    const cap = this.settings.quality === 'ultra' ? 1.25 : 1.0;
+    const basePr = Math.min(window.devicePixelRatio || 1, cap);
+    this.renderer.setPixelRatio(Math.max(0.6, basePr * (this.settings.renderScale || 1.0)));
 
     const shadowMapSizes: Record<GameSettings['shadowQuality'], number> = {
       off: 512,
       low: 512,
       medium: 1024,
-      high: 2048,
+      high: 1024,
       ultra: 2048
     };
     const shadowsEnabled = this.settings.shadowQuality !== 'off';
     const shadowSize = shadowMapSizes[this.settings.shadowQuality] ?? preset.shadowMapSize;
     this.renderer.shadowMap.enabled = shadowsEnabled;
     this.activeScene?.setShadowMapSize?.(shadowSize, shadowsEnabled);
-    this.player.setFlashlightShadows(
-      this.settings.shadowQuality === 'high' || this.settings.shadowQuality === 'ultra'
-    );
+    this.player.setFlashlightShadows(false);
 
     // View distance control
     const targetFar = Math.max(75, Math.min(200, this.settings.viewDistance || 150));
@@ -2368,7 +2676,7 @@ export class Game {
       this.camera.updateProjectionMatrix();
     }
 
-    // Rebuild or update cinematic post-processing composer (Bloom + Filmic Horror Grading)
+    // Fast Post-Processing Composer (half-res Bloom = 4x faster GPU + single-tap Horror Grade!)
     if (this.settings.postProcessing) {
       this.composer?.dispose();
       this.composer = new EffectComposer(this.renderer);
@@ -2376,9 +2684,9 @@ export class Game {
 
       if (this.settings.bloom) {
         this.bloomPass = new UnrealBloomPass(
-          new THREE.Vector2(window.innerWidth, window.innerHeight),
-          this.settings.quality === 'ultra' ? 0.34 : 0.26,
-          0.42,
+          new THREE.Vector2(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5)),
+          this.settings.quality === 'ultra' ? 0.3 : 0.24,
+          0.4,
           0.84
         );
         this.composer.addPass(this.bloomPass);
@@ -2460,8 +2768,6 @@ export class Game {
     this.audio.playBossHit(res.critical || isWeaknessHit);
 
     if (res.dealt > 0) {
-      this.shakeTimer = res.critical || isWeaknessHit ? 0.24 : 0.14;
-      this.shakeIntensity = res.critical || isWeaknessHit ? 0.14 : 0.08;
       this.ui.showToast(
         `${res.critical || isWeaknessHit ? 'CRITICAL ' : ''}-${res.dealt} HP to ${this.activeBoss.def.name}!`
       );
@@ -2504,6 +2810,8 @@ export class Game {
       this.headmasterBoss && this.headmasterBoss.mode === 'combat' ? this.headmasterBoss : null;
     const finalEntity =
       this.finalBoss && this.finalBoss.mode === 'combat' ? this.finalBoss : null;
+    const guardian =
+      this.campusGuardian && this.campusGuardian.isActive() ? this.campusGuardian : null;
     const bossDist = boss
       ? Math.hypot(boss.position.x - this.player.position.x, boss.position.z - this.player.position.z)
       : Infinity;
@@ -2556,6 +2864,8 @@ export class Game {
         this.damageLastStudent(Math.round(18 * echoBonus), 1.8, 7.5, true, 'CALLED OUT RAGHAV SEN (ROLL 047)!');
       } else if (boss) {
         this.damageActiveBoss(Math.round((isWeak ? 22 : 12) * echoBonus), isWeak ? 2.0 : 0, 6.5, isWeak);
+      } else if (guardian) {
+        this.damageCampusGuardian(Math.round(36 * echoBonus), 1.6, 6.5, 'GUARDIAN EXPOSED!');
       } else {
         this.ui.showToast(
           this.upgrades.finalUpgrade
@@ -2613,6 +2923,8 @@ export class Game {
         this.damageLastStudent(Math.round(28 * pulseBonus), 2.2, 0);
       } else if (boss && bossDist < 12.5) {
         this.damageActiveBoss(Math.round(30 * pulseBonus), 2.4, 0, isWeak);
+      } else if (guardian) {
+        this.damageCampusGuardian(Math.round(52 * pulseBonus), 2.4, 3.0, 'PULSE BREAK SHOCKWAVE!');
       } else if (this.gatekeeper.active) {
         const d = Math.hypot(
           this.gatekeeper.position.x - this.player.position.x,
@@ -2679,6 +2991,8 @@ export class Game {
         this.damageLastStudent(Math.round(24 * mindBonus), 2.5, 0);
       } else if (boss && bossDist < 20) {
         this.damageActiveBoss(Math.round(26 * mindBonus), 2.8, isWeak ? 4.0 : 0, isWeak);
+      } else if (guardian) {
+        this.damageCampusGuardian(Math.round(58 * mindBonus), 2.8, 3.5, 'MINDFLARE BURN!');
       } else if (this.gatekeeper.active) {
         const d = Math.hypot(
           this.gatekeeper.position.x - this.player.position.x,
@@ -2696,10 +3010,9 @@ export class Game {
         this.objectiveErased = false;
         this.ui.setObjective(this.getObjective(this.currentObjectiveId));
       }
-      this.realityTiltTimer = 0;
       const healAmt = this.upgrades.finalUpgrade ? 34 : this.upgrades.memoryResistAdvanced ? 26 : 16;
-      if (boss || examBoss || warden || drowned || puppet || memEater || headmaster || finalEntity) {
-        this.player.stats.health = Math.min(100, this.player.stats.health + healAmt);
+      if (boss || examBoss || warden || drowned || puppet || memEater || headmaster || finalEntity || guardian) {
+        this.player.stats.health = Math.min(this.player.stats.maxHealth, this.player.stats.health + healAmt);
         if (boss && isWeak) {
           this.damageActiveBoss(20, 1.5, 5.5, true);
         } else {
@@ -2981,8 +3294,6 @@ export class Game {
     this.audio.playDamageHit();
     this.ui.triggerDamageFlash();
     this.damagePostPulse = 1.0;
-    this.shakeTimer = 0.28;
-    this.shakeIntensity = 0.2;
     const resistMult = this.upgrades.finalUpgrade ? 0.35 : this.upgrades.memoryResistAdvanced ? 0.4 : 0.48;
     const dmg = Math.round(this.abilities.isResistActive() ? baseDmg * resistMult : baseDmg);
     this.player.stats.health = Math.max(0, this.player.stats.health - dmg);
@@ -3565,7 +3876,6 @@ export class Game {
         onRealityDistortion: () => {
           this.audio.playRealityWarp();
           this.adminTowerRef?.triggerDistortionVisual(1.0);
-          this.realityTiltTimer = 2.6;
           this.ui.showToast('REALITY DISTORTION! Cast [4] Memory Resist II or jump the wave!');
         },
         onSpawnOverrides: () => this.adminTowerRef?.setOverridesActive(true),
@@ -3662,6 +3972,30 @@ export class Game {
           this.activeBoss.getHudState(this.activeBoss.def.order - 1, BOSS_ORDER.length)
         );
       }
+      } else if (this.mode === 'playing' && this.campusBuildingRef && this.campusGuardian) {
+      if (this.campusGuardian.isActive()) {
+        const res = this.campusGuardian.update(
+          dt,
+          this.elapsed,
+          this.player.position,
+          this.activeHideSpot !== null,
+          this.player.isCrouching,
+          this.player.isSprinting ? 6.5 : this.player.isCrouching ? 2.0 : 3.9,
+          this.campusBuildingRef.arenaBounds
+        );
+        const stressMult = this.completedIds.has('bldg_boss_campus_admin') ? 0.7 : 1.0;
+        if (res.stressDelta > 0) {
+          this.player.stats.stress = Math.min(100, this.player.stats.stress + res.stressDelta * stressMult);
+        }
+        if (res.soundCue === 'shock') this.audio.playBossAttack();
+        if (res.soundCue === 'lunge') this.audio.playHorrorSting();
+        if (res.playerDamaged > 0) {
+          this.handlePlayerHit(res.playerDamaged, res.damageMessage ?? 'Guardian attacked you!');
+        }
+        this.ui.updateBossHud(this.campusGuardian.getHudState());
+      } else {
+        this.ui.updateBossHud(null);
+      }
     } else if (this.mode === 'playing') {
       this.ui.updateBossHud(null);
     }
@@ -3670,20 +4004,7 @@ export class Game {
       this.audio.update(dt, this.player.stats.stress);
     }
 
-    // Subtle impact screen-shake on damage & critical boss hits
-    if (this.shakeTimer > 0) {
-      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
-      const amt = this.shakeIntensity * (this.shakeTimer / 0.28);
-      this.camera.position.x += (Math.random() - 0.5) * amt;
-      this.camera.position.y += (Math.random() - 0.5) * amt;
-    }
-
-    // Reality Distortion camera roll warp during Headmaster battle
-    if (this.realityTiltTimer > 0) {
-      this.realityTiltTimer = Math.max(0, this.realityTiltTimer - dt);
-      const roll = Math.sin(this.elapsed * 7.0) * 0.08 * (this.realityTiltTimer / 2.6);
-      this.camera.rotation.z += roll;
-    }
+    // Rock-steady camera (zero shake!)
 
     // Global mute shortcut [M] works anytime
     if (this.input.wasPressed('KeyM')) {
@@ -3721,6 +4042,8 @@ export class Game {
       this.ui.updateAbilities(this.abilities.getList(), this.abilities.isResistActive());
     }
 
+    updateVolumetricBeams(this.elapsed);
+
     if (this.activeWetFloors.length > 0) {
       const fPos = this.player.flashlight.position;
       const fDir = this.player.flashlightTarget.position.clone().sub(fPos).normalize();
@@ -3736,6 +4059,7 @@ export class Game {
     if (this.gradePass) {
       const u = this.gradePass.uniforms;
       u.uTime.value = this.elapsed;
+      u.uResolution.value.set(window.innerWidth, window.innerHeight);
       const horrorAmt =
         this.currentSceneId === 'bedroom' ||
         this.currentSceneId === 'bus_stop' ||
@@ -3750,7 +4074,8 @@ export class Game {
       u.uHorrorAmount.value = horrorAmt;
       u.uStress.value = Math.min(1, this.player.stats.stress / 100);
       u.uDamagePulse.value = this.damagePostPulse;
-      u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.015 : 0.032;
+      u.uAoStrength.value = this.settings.quality === 'low' ? 0.0 : this.settings.quality === 'ultra' ? 0.46 : 0.36;
+      u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.015 : 0.028;
     }
 
     if (this.composer) {

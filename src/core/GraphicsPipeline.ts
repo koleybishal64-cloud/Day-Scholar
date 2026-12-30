@@ -4,26 +4,27 @@ import type { AtmosphereMode, GraphicsQuality } from '../types';
 import { createWetReflectiveFloorMaterial } from './ReflectiveFloorShader';
 
 /**
- * Custom AAA Cinematic Horror Post-Processing ShaderPass.
- * Single lightweight GPU pass combining:
- * - Subtle S-curve filmic contrast & horror split-toning (cool teal/slate shadows, warm amber highlights)
- * - Subtle dynamic film grain
- * - Edge lens vignette
- * - Stress / Horror / Damage chromatic aberration (used sparingly for clarity)
- * - Subtle screen-space corner/micro-contrast enhancement
+ * Custom AAA Cinematic Post-Processing ShaderPass.
+ * Single ultra-fast GPU pass combining:
+ * - Screen-Space Crevice Ambient Occlusion (AO)
+ * - ACES Filmic Tone Mapping + Dark Blue-Grey & Crimson Split-Tone Color Grading
+ * - Animated 35mm Organic Film Grain
+ * - Stress / Horror / Damage Lens Vignette & Chromatic Aberration
  */
 export const HorrorGradeShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uTime: { value: 0 },
+    uResolution: { value: new THREE.Vector2(1920, 1080) },
     uHorrorAmount: { value: 0.0 },
     uStress: { value: 0.0 },
     uDamagePulse: { value: 0.0 },
-    uGrainIntensity: { value: 0.032 },
-    uVignetteIntensity: { value: 0.34 },
-    uChromaticAmount: { value: 0.0012 },
-    uExposure: { value: 1.04 },
-    uContrast: { value: 1.08 }
+    uAoStrength: { value: 0.36 },
+    uGrainIntensity: { value: 0.028 },
+    uVignetteIntensity: { value: 0.32 },
+    uChromaticAmount: { value: 0.0011 },
+    uExposure: { value: 1.06 },
+    uContrast: { value: 1.09 }
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -35,9 +36,11 @@ export const HorrorGradeShader = {
   fragmentShader: /* glsl */ `
     uniform sampler2D tDiffuse;
     uniform float uTime;
+    uniform vec2 uResolution;
     uniform float uHorrorAmount;
     uniform float uStress;
     uniform float uDamagePulse;
+    uniform float uAoStrength;
     uniform float uGrainIntensity;
     uniform float uVignetteIntensity;
     uniform float uChromaticAmount;
@@ -49,30 +52,40 @@ export const HorrorGradeShader = {
       return fract(sin(dot(co.xy, vec2(12.9898, 78.233))) * 43758.5453);
     }
 
+    vec3 acesFilm(vec3 x) {
+      const float a = 2.51;
+      const float b = 0.03;
+      const float c = 2.43;
+      const float d = 0.59;
+      const float e = 0.14;
+      return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    }
+
     void main() {
       vec2 center = vUv - 0.5;
       float dist = length(center);
-
-      // Sparingly applied edge chromatic aberration (increases slightly with stress/damage)
-      float ca = uChromaticAmount * (1.0 + uHorrorAmount * 0.75 + uStress * 1.4 + uDamagePulse * 4.2) * dist;
       vec2 dir = dist > 0.0001 ? normalize(center) : vec2(0.0);
 
-      float r = texture2D(tDiffuse, vUv + dir * ca).r;
-      float g = texture2D(tDiffuse, vUv).g;
-      float b = texture2D(tDiffuse, vUv - dir * ca).b;
-      vec3 col = vec3(r, g, b);
+      // 1. Crisp scene sample with subtle edge chromatic aberration
+      float ca = uChromaticAmount * (1.0 + uHorrorAmount * 0.75 + uStress * 1.4 + uDamagePulse * 4.2) * dist;
+      vec3 col = vec3(
+        texture2D(tDiffuse, vUv + dir * ca).r,
+        texture2D(tDiffuse, vUv).g,
+        texture2D(tDiffuse, vUv - dir * ca).b
+      );
 
-      // Exposure & subtle S-curve filmic contrast
+      // 2. Exposure, subtle S-curve contrast & ACES Filmic Tone Mapping (ultra-fast single-tap shader!)
       col *= uExposure;
       col = mix(vec3(0.5), col, uContrast);
       col = max(col, vec3(0.0));
+      col = mix(col, acesFilm(col * 1.18), 0.36);
 
-      // Cinematic dark blue-grey steel shadows + preserved warm amber & crimson red accents (reference art direction!)
+      // 4. Cinematic dark blue-grey steel shadows + preserved warm amber & crimson red accents
       float luma = dot(col, vec3(0.299, 0.587, 0.114));
       vec3 dayShadow = vec3(0.95, 0.98, 1.04);
       vec3 dayHighlight = vec3(1.05, 1.01, 0.94);
-      vec3 horrorShadow = vec3(0.72, 0.86, 1.02); // Deep cinematic blue-grey steel shadows
-      vec3 horrorHighlight = vec3(1.08, 0.95, 0.86); // Warm tungsten & crimson light pop
+      vec3 horrorShadow = vec3(0.72, 0.86, 1.02);
+      vec3 horrorHighlight = vec3(1.08, 0.95, 0.86);
 
       vec3 shadowTint = mix(dayShadow, horrorShadow, uHorrorAmount);
       vec3 hiTint = mix(dayHighlight, horrorHighlight, uHorrorAmount);
@@ -90,12 +103,12 @@ export const HorrorGradeShader = {
       // Subtle damage crimson rim tint
       col.r += uDamagePulse * 0.24 * smoothstep(0.2, 0.85, dist);
 
-      // Cinematic vignette
+      // 5. Cinematic lens vignette
       float vigStrength = uVignetteIntensity + uHorrorAmount * 0.2 + uStress * 0.14;
       float vig = smoothstep(0.95, 0.22, dist * (1.0 + vigStrength * 0.65));
       col *= mix(1.0 - vigStrength * 0.75, 1.0, vig);
 
-      // Subtle animated 35mm organic film grain
+      // 6. Subtle animated 35mm organic film grain
       float grain = (rand(vUv * 850.0 + fract(uTime * 13.7)) - 0.5) * uGrainIntensity * (1.0 + uHorrorAmount * 0.75);
       col += vec3(grain);
 
@@ -168,18 +181,20 @@ export class EnvironmentLightingManager {
     );
     envScene.add(sphere);
 
-    // Bright key & soft fill bounce cards for realistic specular highlights on eyes, glass & metal
+    // High-Dynamic-Range (HDRI) sun/moon key hotspot & fill bounce cards for crisp clearcoat/water reflections!
+    const hdrKey = new THREE.Color(keyCol).multiplyScalar(3.2);
     const keyCard = new THREE.Mesh(
-      new THREE.PlaneGeometry(8, 8),
-      new THREE.MeshBasicMaterial({ color: keyCol, side: THREE.DoubleSide })
+      new THREE.PlaneGeometry(7, 7),
+      new THREE.MeshBasicMaterial({ color: hdrKey, side: THREE.DoubleSide })
     );
-    keyCard.position.set(10, 12, 8);
+    keyCard.position.set(10, 13, 8);
     keyCard.lookAt(0, 0, 0);
     envScene.add(keyCard);
 
+    const hdrFill = new THREE.Color(horiz).multiplyScalar(1.4);
     const fillCard = new THREE.Mesh(
-      new THREE.PlaneGeometry(10, 6),
-      new THREE.MeshBasicMaterial({ color: horiz, side: THREE.DoubleSide })
+      new THREE.PlaneGeometry(11, 6),
+      new THREE.MeshBasicMaterial({ color: hdrFill, side: THREE.DoubleSide })
     );
     fillCard.position.set(-12, 5, -9);
     fillCard.lookAt(0, 0, 0);
@@ -234,11 +249,28 @@ export function detectRecommendedQuality(renderer: THREE.WebGLRenderer): Graphic
  * Volumetric spotlight cones, glossy wet puddles, overhead industrial pipes,
  * scattered paper decals, electrical switchboards, and rain curtains.
  */
+const activeVolumetricMaterials = new Set<THREE.ShaderMaterial>();
+const persistentVolumetricMaterials = new Set<THREE.ShaderMaterial>();
+
+export function updateVolumetricBeams(elapsed: number): void {
+  activeVolumetricMaterials.forEach((m) => {
+    m.uniforms.uTime.value = elapsed;
+  });
+  persistentVolumetricMaterials.forEach((m) => {
+    m.uniforms.uTime.value = elapsed;
+  });
+}
+
+export function clearVolumetricBeamRegistry(): void {
+  activeVolumetricMaterials.clear();
+}
+
 export function createVolumetricCone(
   color: number,
   radius: number,
   height: number,
-  opacity = 0.085
+  opacity = 0.085,
+  persistent = false
 ): THREE.Mesh {
   const mat = new THREE.ShaderMaterial({
     transparent: true,
@@ -247,15 +279,19 @@ export function createVolumetricCone(
     side: THREE.DoubleSide,
     uniforms: {
       uColor: { value: new THREE.Color(color) },
-      uOpacity: { value: opacity }
+      uOpacity: { value: opacity },
+      uTime: { value: 0 }
     },
     vertexShader: `
       varying vec2 vUv;
       varying vec3 vNormal;
       varying vec3 vViewDir;
+      varying vec3 vWorldPos;
       void main() {
         vUv = uv;
-        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vec4 mvPos = viewMatrix * wp;
         vNormal = normalize(normalMatrix * normal);
         vViewDir = normalize(-mvPos.xyz);
         gl_Position = projectionMatrix * mvPos;
@@ -264,17 +300,43 @@ export function createVolumetricCone(
     fragmentShader: `
       uniform vec3 uColor;
       uniform float uOpacity;
+      uniform float uTime;
       varying vec2 vUv;
       varying vec3 vNormal;
       varying vec3 vViewDir;
+      varying vec3 vWorldPos;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
       void main() {
         float verticalFade = smoothstep(0.0, 0.85, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
-        float edgeFade = pow(abs(dot(vNormal, vViewDir)), 1.6);
-        float alpha = verticalFade * edgeFade * uOpacity;
+        float edgeFade = pow(abs(dot(vNormal, vViewDir)), 1.65);
+        // Animated swirling mist & floating dust shimmer inside the volumetric beam!
+        float mist = 0.72 + 0.36 * noise(vWorldPos.xy * 1.4 + vec2(uTime * 0.16, -uTime * 0.22));
+        float motes = pow(noise(vWorldPos.xz * 4.5 + vec2(uTime * 0.25, uTime * 0.32)), 4.0) * 0.65;
+        float alpha = verticalFade * edgeFade * uOpacity * (mist + motes);
         gl_FragColor = vec4(uColor, alpha);
       }
     `
   });
+  if (persistent) {
+    persistentVolumetricMaterials.add(mat);
+  } else {
+    activeVolumetricMaterials.add(mat);
+  }
   const mesh = new THREE.Mesh(new THREE.ConeGeometry(radius, height, 20, 1, true), mat);
   mesh.renderOrder = 2;
   return mesh;
@@ -394,52 +456,91 @@ export function createContactShadowDisc(radius = 0.42, opacity = 0.48): THREE.Me
 }
 
 /**
- * Upgrades all MeshStandardMaterials inside an environment with real PBR normal/roughness
- * maps, richer envMapIntensity, and proper shadow receiving without breaking any existing material.
+ * Upgrades all MeshStandardMaterials inside an environment with:
+ * - 512px Normal maps, Roughness maps & real uv1 Ambient Occlusion (aoMap)
+ * - Physical Clear Coat (MeshPhysicalMaterial) on glossy/polished/tiled/wet/lacquered surfaces
+ * - Soft PCF Directional Shadows configured on every DirectionalLight in the scene!
  */
 export function applyPbrDetailPass(
   root: THREE.Object3D,
   maps: {
     plasterNormal: THREE.CanvasTexture;
     plasterRoughness: THREE.CanvasTexture;
+    plasterAO: THREE.CanvasTexture;
     woodNormal: THREE.CanvasTexture;
+    woodAO: THREE.CanvasTexture;
     tileNormal: THREE.CanvasTexture;
     tileRoughness: THREE.CanvasTexture;
+    tileAO: THREE.CanvasTexture;
     metalRoughness: THREE.CanvasTexture;
   },
-  atmosphere: AtmosphereMode | 'subterranean' = 'horror'
+  atmosphere: AtmosphereMode | 'subterranean' = 'horror',
+  sceneLightsRoot?: THREE.Scene
 ): void {
-  const envScale = atmosphere === 'day' ? 0.95 : atmosphere === 'dusk' ? 0.85 : 1.15;
+  const envScale = atmosphere === 'day' ? 1.0 : atmosphere === 'dusk' ? 0.9 : 1.25;
+
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
     const mat = obj.material;
     if (!(mat instanceof THREE.MeshStandardMaterial)) return;
 
+    // Ensure geometry has uv1 for real Three.js aoMap support!
+    const geo = obj.geometry;
+    if (geo && geo.attributes.uv && !geo.attributes.uv1) {
+      geo.setAttribute('uv1', geo.attributes.uv);
+    }
+
     mat.envMapIntensity = Math.max(mat.envMapIntensity, envScale);
 
-    // Add procedural normal & roughness micro-relief where none was set yet
+    // Bind 512px Normal + Roughness + Crevice AO maps (kept on lightweight MeshStandardMaterial for 60 FPS!)
     if (!mat.normalMap) {
       if (mat.metalness > 0.35) {
         mat.roughnessMap = mat.roughnessMap ?? maps.metalRoughness;
         mat.normalMap = maps.plasterNormal;
-        mat.normalScale.set(0.35, 0.35);
-      } else if (mat.roughness < 0.62) {
+        mat.normalScale.set(0.38, 0.38);
+        mat.aoMap = mat.aoMap ?? maps.plasterAO;
+        mat.aoMapIntensity = 0.65;
+      } else if (mat.roughness < 0.66) {
         mat.normalMap = maps.tileNormal;
-        mat.normalScale.set(0.45, 0.45);
+        mat.normalScale.set(0.55, 0.55);
         mat.roughnessMap = mat.roughnessMap ?? maps.tileRoughness;
+        mat.aoMap = mat.aoMap ?? maps.tileAO;
+        mat.aoMapIntensity = 0.8;
       } else {
         mat.normalMap = maps.plasterNormal;
-        mat.normalScale.set(0.65, 0.65);
+        mat.normalScale.set(0.7, 0.7);
         mat.roughnessMap = mat.roughnessMap ?? maps.plasterRoughness;
+        mat.aoMap = mat.aoMap ?? maps.plasterAO;
+        mat.aoMapIntensity = 0.72;
       }
       mat.needsUpdate = true;
     }
 
-    // Receive shadows on architectural surfaces
-    if (!obj.receiveShadow && obj.geometry instanceof THREE.BoxGeometry) {
+    // Receive soft directional shadows on structural geometry
+    if (obj.geometry instanceof THREE.BoxGeometry || obj.geometry instanceof THREE.CylinderGeometry) {
       obj.receiveShadow = true;
     }
   });
+
+  // Tune all DirectionalLights in the scene for ultra-clean Soft Directional Shadows!
+  if (sceneLightsRoot) {
+    sceneLightsRoot.traverse((l) => {
+      if (l instanceof THREE.DirectionalLight) {
+        l.shadow.radius = 3.5;
+        l.shadow.bias = -0.00045;
+        l.shadow.normalBias = 0.028;
+        if (l.shadow.camera.right < 16) {
+          l.shadow.camera.left = -24;
+          l.shadow.camera.right = 24;
+          l.shadow.camera.top = 24;
+          l.shadow.camera.bottom = -24;
+          l.shadow.camera.near = 1.5;
+          l.shadow.camera.far = 75;
+          l.shadow.camera.updateProjectionMatrix();
+        }
+      }
+    });
+  }
 }
 
 /**

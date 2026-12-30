@@ -7,6 +7,10 @@ import * as THREE from 'three';
  */
 export function disposeObject3D(root: THREE.Object3D): void {
   root.traverse((obj) => {
+    const disposable = obj as { dispose?: () => void };
+    if (typeof disposable.dispose === 'function') {
+      disposable.dispose();
+    }
     const mesh = obj as THREE.Mesh;
     if (mesh.geometry && typeof mesh.geometry.dispose === 'function') {
       mesh.geometry.dispose();

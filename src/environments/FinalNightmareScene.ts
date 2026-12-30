@@ -186,7 +186,7 @@ export class FinalNightmareScene {
       shallowColor: 0x1b5c6e,
       skyColor: 0x3b1a28,
       specularColor: 0x7aeaff,
-      opacity: 0.95,
+      opacity: 0.94,
       waveScale: 1.1,
       ritualGlow: 0.85
     });
