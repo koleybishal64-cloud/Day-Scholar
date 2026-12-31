@@ -101,6 +101,9 @@ export interface GameSettings {
   shadowQuality: ShadowQuality;
   postProcessing: boolean;
   bloom: boolean;
+  ambientOcclusion: boolean;
+  screenSpaceReflections: boolean;
+  adaptiveResolution: boolean;
   fogQuality: 'low' | 'medium' | 'high';
   viewDistance: number; // 75 to 180
   cameraMotion: boolean;
@@ -227,7 +230,7 @@ export const QUALITY_PRESETS: Record<GraphicsQuality, QualityPreset> = {
   ultra: {
     pixelRatioCap: 2.0,
     shadows: true,
-    shadowMapSize: 2048,
+    shadowMapSize: 3072,
     usePostProcessing: true,
     bloomStrength: 0.36,
     fogDensityScale: 0.95,

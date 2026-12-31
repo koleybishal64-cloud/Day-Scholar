@@ -16,6 +16,7 @@ import {
 } from '../core/GraphicsPipeline';
 import { InputManager } from '../core/InputManager';
 import { updateWetFloorUniforms } from '../core/ReflectiveFloorShader';
+import { ScreenSpacePass } from '../core/ScreenSpacePass';
 import { SaveManager } from '../core/SaveManager';
 import { SettingsManager } from '../core/SettingsManager';
 import { BOSS_DEFINITIONS, BOSS_ORDER } from '../data/bossData';
@@ -90,7 +91,13 @@ export class Game {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private composer: EffectComposer | null = null;
-  private bloomPass: UnrealBloomPass | null = null;
+  private postKey = '';
+  private adaptiveScale = 1;
+  private scaleTimer = 0;
+  private scaleFrames = 0;
+  private headroom = 0;
+  private readonly bufferSize = new THREE.Vector2();
+  private readonly flashDirection = new THREE.Vector3();
   private gradePass: ShaderPass | null = null;
   private readonly envLighting: EnvironmentLightingManager;
   private readonly sharedPbr: PbrDetailMaps;
@@ -227,7 +234,6 @@ export class Game {
     this.player.setState(0, 0, 14.5, Math.PI);
 
     this.audio.setVolume(this.settings.volume);
-    this.applyQualityPreset();
     this.handleResize();
 
     window.addEventListener('resize', this.handleResize);
@@ -240,13 +246,15 @@ export class Game {
     window.removeEventListener('resize', this.handleResize);
     this.input.dispose();
     this.activeBoss?.dispose();
+    this.releaseSceneShadows();
+    this.player.flashlight.dispose();
     this.activeScene?.dispose();
     this.gatekeeper.dispose(this.scene);
     this.abilities.dispose();
     this.audio.dispose();
     this.envLighting.dispose();
     this.sharedPbr.dispose();
-    this.composer?.dispose();
+    this.disposePostProcessing();
     this.renderer.dispose();
   }
 
@@ -303,6 +311,8 @@ export class Game {
 
   private loadScene(id: SceneId, showPlayer = true): void {
     this.clearActiveBoss();
+    this.releaseSceneShadows();
+    clearVolumetricBeamRegistry();
     if (this.activeScene) {
       this.activeScene.dispose();
       this.activeScene = null;
@@ -777,8 +787,7 @@ export class Game {
       this.syncHorrorState();
     }
 
-    // Apply AAA 512px PBR Normal/Roughness/AO maps, Clear Coat, Soft Shadows, bespoke boss props & PMREM IBL!
-    clearVolumetricBeamRegistry();
+    // Apply surface detail once when the scene is constructed.
     this.activeWetFloors = [];
     if (this.activeScene.group) {
       this.activeWetFloors = decorateBossEnvironmentRealism(id, this.activeScene.group);
@@ -791,7 +800,7 @@ export class Game {
           : id === 'campus'
             ? this.atmosphere
             : 'subterranean';
-      applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind, this.scene);
+      applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind);
     }
     this.syncEnvironmentLighting();
     this.applyQualityPreset();
@@ -2646,62 +2655,139 @@ export class Game {
     this.settings = this.settingsManager.update(patch);
     this.audio.setVolume(this.settings.volume);
     this.ui.setSettings(this.settings);
-    this.applyQualityPreset();
+    if ('quality' in patch || 'renderScale' in patch || 'adaptiveResolution' in patch) {
+      this.adaptiveScale = 1;
+      this.scaleTimer = this.scaleFrames = this.headroom = 0;
+    }
+    if ('quality' in patch || 'renderScale' in patch || 'adaptiveResolution' in patch ||
+        'shadowQuality' in patch || 'viewDistance' in patch || 'postProcessing' in patch ||
+        'bloom' in patch || 'ambientOcclusion' in patch || 'screenSpaceReflections' in patch) {
+      this.applyQualityPreset();
+    }
+  }
+
+  private releaseSceneShadows(): void {
+    this.scene.traverse(light => {
+      if (light instanceof THREE.DirectionalLight) {
+        light.shadow.dispose();
+        light.shadow.map = null;
+      }
+    });
+  }
+
+  private configureShadows(): void {
+    const quality = this.settings.shadowQuality;
+    const enabled = quality !== 'off';
+    const size = Math.min(this.renderer.capabilities.maxTextureSize,
+      { off: 512, low: 512, medium: 1024, high: 2048, ultra: 3072 }[quality]);
+    this.renderer.shadowMap.enabled = enabled;
+    this.activeScene?.setShadowMapSize?.(size, enabled);
+    this.player.setFlashlightShadows(quality === 'high' || quality === 'ultra', quality === 'ultra' ? 1024 : 512);
+    const campus = this.currentSceneId === 'campus';
+    const halfWidth = campus ? 52 : this.currentSceneId === 'bedroom' ? 5.6 :
+      this.currentSceneId === 'bus_stop' ? 26 : 22;
+    this.scene.traverse(light => {
+      if (!(light instanceof THREE.DirectionalLight)) return;
+      light.castShadow = enabled;
+      const shadow = light.shadow;
+      if (!enabled || shadow.mapSize.x !== size) {
+        shadow.map?.dispose();
+        shadow.map = null;
+        shadow.mapSize.set(size, size);
+      }
+      if (!enabled) return;
+      // Moving the directional source along its axis increases depth coverage
+      // without changing the angle of light or moving shadows with the camera.
+      light.position.setLength(halfWidth * 1.6);
+      const camera = shadow.camera;
+      camera.left = camera.bottom = -halfWidth;
+      camera.right = camera.top = halfWidth;
+      camera.near = 0.25;
+      camera.far = halfWidth * 3.25;
+      camera.updateProjectionMatrix();
+      shadow.bias = -0.00014;
+      shadow.normalBias = THREE.MathUtils.clamp(halfWidth * 1.2 / size, 0.009, 0.065);
+      shadow.needsUpdate = true;
+    });
+  }
+
+  private disposePostProcessing(): void {
+    if (!this.composer) return;
+    for (const pass of this.composer.passes) pass.dispose();
+    this.composer.dispose();
+    this.composer = null;
+    this.gradePass = null;
   }
 
   private applyQualityPreset(): void {
-    const preset = QUALITY_PRESETS[this.settings.quality];
-    // Cap pixel ratio cleanly (prevents Windows 150% DPI scaling from forcing 1620p lag!)
-    const cap = this.settings.quality === 'ultra' ? 1.25 : 1.0;
-    const basePr = Math.min(window.devicePixelRatio || 1, cap);
-    this.renderer.setPixelRatio(Math.max(0.6, basePr * (this.settings.renderScale || 1.0)));
-
-    const shadowMapSizes: Record<GameSettings['shadowQuality'], number> = {
-      off: 512,
-      low: 512,
-      medium: 1024,
-      high: 1024,
-      ultra: 2048
-    };
-    const shadowsEnabled = this.settings.shadowQuality !== 'off';
-    const shadowSize = shadowMapSizes[this.settings.shadowQuality] ?? preset.shadowMapSize;
-    this.renderer.shadowMap.enabled = shadowsEnabled;
-    this.activeScene?.setShadowMapSize?.(shadowSize, shadowsEnabled);
-    this.player.setFlashlightShadows(false);
-
-    // View distance control
-    const targetFar = Math.max(75, Math.min(200, this.settings.viewDistance || 150));
-    if (this.camera.far !== targetFar) {
-      this.camera.far = targetFar;
-      this.camera.updateProjectionMatrix();
-    }
-
-    // Fast Post-Processing Composer (half-res Bloom = 4x faster GPU + single-tap Horror Grade!)
-    if (this.settings.postProcessing) {
-      this.composer?.dispose();
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
-
-      if (this.settings.bloom) {
-        this.bloomPass = new UnrealBloomPass(
-          new THREE.Vector2(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5)),
-          this.settings.quality === 'ultra' ? 0.3 : 0.24,
-          0.4,
-          0.84
-        );
-        this.composer.addPass(this.bloomPass);
-      } else {
-        this.bloomPass = null;
+    const s = this.settings;
+    this.configureShadows();
+    this.camera.far = THREE.MathUtils.clamp(s.viewDistance, 75, 180);
+    this.camera.updateProjectionMatrix();
+    const key = [s.postProcessing, s.quality, s.bloom, s.ambientOcclusion, s.screenSpaceReflections].join('/');
+    if (this.postKey !== key) {
+      this.postKey = key;
+      this.disposePostProcessing();
+      if (s.postProcessing && (this.renderer.extensions.has('EXT_color_buffer_float') ||
+          this.renderer.extensions.has('EXT_color_buffer_half_float'))) {
+        const composer = this.composer = new EffectComposer(this.renderer);
+        composer.setPixelRatio(1); // Pass exact drawing buffer sizes, including fractional display scaling.
+        composer.addPass(new RenderPass(this.scene, this.camera));
+        this.gradePass = createHorrorGradePass();
+        if (s.ambientOcclusion || s.screenSpaceReflections) {
+          // All intermediate passes are in-place or use a private target.
+          // Only the final colour grade writes to the screen.
+          const source = composer.readBuffer;
+          source.depthTexture = new THREE.DepthTexture(source.width, source.height, THREE.UnsignedIntType);
+          const lighting = new ScreenSpacePass(this.camera, s);
+          composer.addPass(lighting);
+          this.gradePass.uniforms.tLighting.value = lighting.texture;
+          this.gradePass.uniforms.uUseLighting.value = true;
+        }
+        if (s.bloom) {
+          const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), s.quality === 'ultra' ? 0.28 : 0.21, 0.4, 0.84);
+          composer.addPass(bloom);
+        }
+        composer.addPass(this.gradePass);
       }
+    }
+    this.resizeBuffers();
+  }
 
-      this.gradePass = createHorrorGradePass();
-      this.composer.addPass(this.gradePass);
-      this.composer.setSize(window.innerWidth, window.innerHeight);
-    } else if (this.composer) {
-      this.composer.dispose();
-      this.composer = null;
-      this.bloomPass = null;
-      this.gradePass = null;
+  private resizeBuffers(): void {
+    // Avoid multiplying the preset's supersampling by Windows DPI scaling.
+    const cap = 1;
+    const ratio = Math.min(window.devicePixelRatio || 1, cap) * this.settings.renderScale * this.adaptiveScale;
+    const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
+    const pixelRatio = Math.max(0.6, ratio);
+    const rect = this.renderer.getSize(this.bufferSize);
+    if (rect.x !== w || rect.y !== h || pixelRatio !== this.renderer.getPixelRatio()) {
+      this.renderer.setDrawingBufferSize(w, h, pixelRatio);
+    }
+    this.renderer.getDrawingBufferSize(this.bufferSize);
+    if (this.composer && (this.composer.readBuffer.width !== this.bufferSize.x ||
+        this.composer.readBuffer.height !== this.bufferSize.y)) {
+      this.composer.setSize(this.bufferSize.x, this.bufferSize.y);
+    }
+  }
+
+  private adaptToFrameTime(seconds: number): void {
+    if (!this.settings.adaptiveResolution || this.isTransitioning || this.mode !== 'playing' ||
+        document.hidden || seconds <= 0 || seconds > 0.2) return;
+    this.scaleTimer += seconds;
+    this.scaleFrames++;
+    if (this.scaleTimer < 1.6) return;
+    const frameMs = this.scaleTimer * 1000 / this.scaleFrames;
+    this.scaleFrames = this.scaleTimer = 0;
+    // Fast decreases and slow recovery prevent constant reallocations near 60 Hz.
+    this.headroom = frameMs < 17.3 ? this.headroom + 1 : 0;
+    const floor = Math.max(0.62, 0.6 / this.settings.renderScale);
+    const scale = frameMs > 18.25 ? Math.max(floor, this.adaptiveScale - (frameMs > 30 ? 0.15 : 0.08))
+      : this.headroom >= 4 ? Math.min(1, this.adaptiveScale + 0.05) : this.adaptiveScale;
+    if (Math.abs(scale - this.adaptiveScale) > 0.001) {
+      this.adaptiveScale = scale;
+      this.headroom = 0;
+      this.resizeBuffers();
     }
   }
 
@@ -2745,6 +2831,7 @@ export class Game {
   private setAtmosphere(mode: AtmosphereMode, withSting = true): void {
     this.atmosphere = mode;
     this.campusRef?.setAtmosphere(mode);
+    if (this.campusRef) this.configureShadows();
     this.audio.setAtmosphere(mode);
     this.ui.setAtmosphereVisual(mode);
     this.syncEnvironmentLighting();
@@ -3466,10 +3553,7 @@ export class Game {
     const h = Math.max(1, window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
-    if (this.composer) {
-      this.composer.setSize(w, h);
-    }
+    this.resizeBuffers();
   };
 
   private loop = (now: number): void => {
@@ -3480,7 +3564,8 @@ export class Game {
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.elapsed += dt;
 
-    this.fpsAccum += dt;
+    this.adaptToFrameTime(rawDt);
+    this.fpsAccum += Math.max(0, rawDt);
     this.fpsFrames += 1;
     if (this.fpsAccum >= 0.4) {
       this.fpsDisplay = this.fpsFrames / this.fpsAccum;
@@ -3556,11 +3641,11 @@ export class Game {
     if (this.mode === 'menu') {
       const t = this.elapsed * 0.14;
       this.camera.position.set(
-        Math.sin(t) * 8.5 + 4.5,
-        4.6 + Math.sin(t * 0.7) * 0.5,
-        15.8 + Math.cos(t * 0.6) * 1.4
+        Math.sin(t) * 1.5 + 6.9,
+        5.9 + Math.sin(t * 0.7) * 0.24,
+        13.0 + Math.cos(t * 0.6) * 0.45
       );
-      this.camera.lookAt(0, 3.0, -4.5);
+      this.camera.lookAt(-4.6, 4.2, -4.5);
       this.player.root.position.set(0, 0, 14.5);
     } else if (this.currentSceneId === 'bus_ride' && this.busRideRef) {
       const cam = this.busRideRef.getCameraTransform(this.elapsed);
@@ -4046,7 +4131,7 @@ export class Game {
 
     if (this.activeWetFloors.length > 0) {
       const fPos = this.player.flashlight.position;
-      const fDir = this.player.flashlightTarget.position.clone().sub(fPos).normalize();
+      const fDir = this.flashDirection.subVectors(this.player.flashlightTarget.position, fPos).normalize();
       for (let i = 0; i < this.activeWetFloors.length; i++) {
         updateWetFloorUniforms(this.activeWetFloors[i], this.elapsed, fPos, fDir, this.player.flashlightOn);
       }
@@ -4059,7 +4144,7 @@ export class Game {
     if (this.gradePass) {
       const u = this.gradePass.uniforms;
       u.uTime.value = this.elapsed;
-      u.uResolution.value.set(window.innerWidth, window.innerHeight);
+      u.uResolution.value.copy(this.bufferSize);
       const horrorAmt =
         this.currentSceneId === 'bedroom' ||
         this.currentSceneId === 'bus_stop' ||
@@ -4074,9 +4159,10 @@ export class Game {
       u.uHorrorAmount.value = horrorAmt;
       u.uStress.value = Math.min(1, this.player.stats.stress / 100);
       u.uDamagePulse.value = this.damagePostPulse;
-      u.uAoStrength.value = this.settings.quality === 'low' ? 0.0 : this.settings.quality === 'ultra' ? 0.46 : 0.36;
-      u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.015 : 0.028;
+      u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.008 : 0.016;
     }
+
+    this.campusRef?.updateLightVisibility(this.camera, { low: 3, medium: 5, high: 8, ultra: 12 }[this.settings.quality]);
 
     if (this.composer) {
       this.composer.render();

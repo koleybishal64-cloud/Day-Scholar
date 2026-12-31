@@ -48,6 +48,7 @@ interface FlickerLight {
   baseColor: number;
   phase: number;
   isHorrorOnly?: boolean;
+  priority: number;
 }
 
 export class CollegeCampus {
@@ -63,6 +64,39 @@ export class CollegeCampus {
   private skyMat!: THREE.ShaderMaterial;
 
   private flickerLights: FlickerLight[] = [];
+  private readonly rankedLights: FlickerLight[] = [];
+  private readonly frustum = new THREE.Frustum();
+  private readonly projectionView = new THREE.Matrix4();
+  private readonly influence = new THREE.Sphere();
+
+  // Three culls meshes automatically, but tests every visible point light for
+  // every lit pixel. Cull the entire influence sphere, not just the bulb.
+  public updateLightVisibility(camera: THREE.PerspectiveCamera, budget: number): void {
+    camera.updateMatrixWorld();
+    this.frustum.setFromProjectionMatrix(
+      this.projectionView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    );
+    this.corridorRedLight.visible = this.atmosphere !== 'day';
+    this.ritualLight.visible = this.ritualRing.visible;
+    const ranked = this.rankedLights;
+    ranked.length = 0;
+    for (const lamp of this.flickerLights) {
+      const light = lamp.light;
+      if (this.atmosphere === 'day') { light.visible = false; continue; }
+      this.influence.set(light.position, light.distance);
+      lamp.priority = this.frustum.intersectsSphere(this.influence)
+        ? camera.position.distanceToSquared(light.position) / lamp.baseIntensity * (light.visible ? 0.83 : 1)
+        : Infinity;
+      ranked.push(lamp);
+    }
+    // Keep a stable light count to prevent shader recompiles on camera turns.
+    ranked.sort((a, b) => a.priority - b.priority);
+    for (let i = 0; i < ranked.length; i++) {
+      const lamp = ranked[i];
+      lamp.light.visible = i < budget;
+      if (!Number.isFinite(lamp.priority)) lamp.light.intensity = 0;
+    }
+  }
   private lampBulbMats: THREE.MeshStandardMaterial[] = [];
   private upperWindowMats: THREE.MeshStandardMaterial[] = [];
   private ceilingFans: THREE.Group[] = [];
@@ -995,6 +1029,8 @@ export class CollegeCampus {
     // Physically-inspired Rayleigh + Mie Atmospheric Scattering Sky with drifting volumetric clouds!
     this.skyMat = createAtmosphericSkyMaterial();
     this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(150, 32, 20), this.skyMat);
+    this.skyDome.frustumCulled = false;
+    this.skyDome.renderOrder = 10;
     this.group.add(this.skyDome);
 
     // Large luminous full moon + atmospheric blue-white halo framed behind PIT COLLEGE arch (reference top-left!)
@@ -1084,7 +1120,7 @@ export class CollegeCampus {
 
     // Wide paved plaza in front of academic block steps stretching out to West Lab & East Library
     const plaza = new THREE.Mesh(new THREE.BoxGeometry(68, 0.04, 4.8), pavingMat);
-    plaza.position.set(0, 0.0, 0.6);
+    plaza.position.set(0, -0.006, 0.6);
     plaza.receiveShadow = true;
     this.group.add(plaza);
 
@@ -2576,6 +2612,7 @@ export class CollegeCampus {
     this.flickerLights.push({
       light,
       baseIntensity: intensity,
+      priority: Infinity,
       bulbMat,
       baseColor: color,
       phase: x * 0.7 + z * 0.3,
