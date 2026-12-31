@@ -43,6 +43,8 @@ export interface PbrDetailMaps {
   plasterAO: THREE.CanvasTexture;
   woodNormal: THREE.CanvasTexture;
   woodAO: THREE.CanvasTexture;
+  woodRoughness: THREE.CanvasTexture;
+  metalNormal: THREE.CanvasTexture;
   tileNormal: THREE.CanvasTexture;
   tileRoughness: THREE.CanvasTexture;
   tileAO: THREE.CanvasTexture;
@@ -70,7 +72,6 @@ export interface TextureLibrary {
   canteenSign: THREE.CanvasTexture;
   roomSign: THREE.CanvasTexture;
   water: THREE.CanvasTexture;
-  pbr: PbrDetailMaps;
   dispose: () => void;
 }
 
@@ -131,8 +132,12 @@ export function createTextureLibrary(): TextureLibrary {
   );
   // Pond water texture
   const water = track(makeWaterTexture());
-  // Physically-based Normal & Roughness maps (Sobel height-to-normal + weathering)
-  const pbr = createSharedPbrMaps();
+  // Surface classification follows the albedo texture, including cloned materials.
+  for (const t of [plasterCream, plasterOchre, terracotta, dadoTeal]) t.userData.surface = 'plaster';
+  woodDark.userData.surface = 'wood';
+  corridorTile.userData.surface = 'tile';
+  paving.userData.surface = 'stone';
+  asphalt.userData.surface = 'stone';
 
   return {
     plasterCream,
@@ -154,10 +159,8 @@ export function createTextureLibrary(): TextureLibrary {
     canteenSign,
     roomSign,
     water,
-    pbr,
     dispose: () => {
       for (const t of textures) t.dispose();
-      pbr.dispose();
     }
   };
 }
@@ -593,21 +596,27 @@ export function createSharedPbrMaps(): PbrDetailMaps {
   const plasterH = buildHeightCanvas(512, 303, 'plaster');
   const tileH = buildHeightCanvas(512, 409, 'tile');
   const woodH = buildHeightCanvas(512, 521, 'wood');
-  const metalR = buildRoughnessCanvas(512, 617, 65, 165);
+  const metalR = buildRoughnessCanvas(512, 617, 168, 244);
 
   const plasterNormal = configureRepeat(heightToNormalTexture(plasterH, 2.8), 3, 3, false);
   const plasterRoughness = configureRepeat(heightToRoughnessTexture(plasterH, 160, 245), 3, 3, false);
   const plasterAO = configureRepeat(heightToAoTexture(plasterH, 0.48), 3, 3, false);
 
   const tileNormal = configureRepeat(heightToNormalTexture(tileH, 3.2), 4, 4, false);
-  const tileRoughness = configureRepeat(heightToRoughnessTexture(tileH, 72, 185), 4, 4, false);
+  const tileRoughness = configureRepeat(heightToRoughnessTexture(tileH, 108, 210), 4, 4, false);
   const tileAO = configureRepeat(heightToAoTexture(tileH, 0.38), 4, 4, false);
 
   const woodNormal = configureRepeat(heightToNormalTexture(woodH, 2.5), 2, 2, false);
   const woodAO = configureRepeat(heightToAoTexture(woodH, 0.52), 2, 2, false);
 
+  const woodRoughness = configureRepeat(heightToRoughnessTexture(woodH, 165, 245), 1, 1, false);
+  const metalNormal = configureRepeat(heightToNormalTexture(metalR, 1.4), 2, 2, false);
   const metalRoughness = configureRepeat(new THREE.CanvasTexture(metalR), 2, 2, false);
 
+  // Match the UV repeat of each colour map so grout and grain align.
+  for (const t of [tileNormal, tileRoughness, tileAO]) t.repeat.set(8, 3);
+  for (const t of [woodNormal, woodAO]) t.repeat.set(1, 1);
+  for (const t of [plasterNormal, plasterRoughness, plasterAO]) t.repeat.set(2, 1);
   return {
     plasterNormal,
     plasterRoughness,
@@ -617,6 +626,8 @@ export function createSharedPbrMaps(): PbrDetailMaps {
     tileNormal,
     tileRoughness,
     tileAO,
+    metalNormal,
+    woodRoughness,
     metalRoughness,
     dispose: () => {
       plasterNormal.dispose();
@@ -627,6 +638,8 @@ export function createSharedPbrMaps(): PbrDetailMaps {
       tileNormal.dispose();
       tileRoughness.dispose();
       tileAO.dispose();
+      metalNormal.dispose();
+      woodRoughness.dispose();
       metalRoughness.dispose();
     }
   };
@@ -725,7 +738,7 @@ function heightToNormalTexture(heightCanvas: HTMLCanvasElement, strength: number
       const len = Math.hypot(-dx, -dy, 1.0);
       const idx = (y * w + x) * 4;
       dst[idx] = Math.round(((-dx / len) * 0.5 + 0.5) * 255);
-      dst[idx + 1] = Math.round(((-dy / len) * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round(((dy / len) * 0.5 + 0.5) * 255);
       dst[idx + 2] = Math.round(((1.0 / len) * 0.5 + 0.5) * 255);
       dst[idx + 3] = 255;
     }

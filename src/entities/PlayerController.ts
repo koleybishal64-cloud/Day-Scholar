@@ -91,7 +91,7 @@ export class PlayerController {
     this.bodyPivot.rotation.y = this.facingYaw;
     scene.add(this.root);
 
-    // Crisp handheld LED flashlight + soft volumetric dust beam cone (no extra shadow pass for max 60 FPS!)
+    // Keep the near plane beyond the player’s hand to reduce self-shadowing.
     this.flashlight = new THREE.SpotLight(0xfff0d4, 0, 32, Math.PI * 0.24, 0.52, 1.35);
     this.flashlight.castShadow = false;
     scene.add(this.flashlight);
@@ -105,9 +105,22 @@ export class PlayerController {
     this.loadRealisticModel();
   }
 
-  public setFlashlightShadows(_enabled: boolean): void {
-    // Kept false for smooth 60 FPS without double shadow-map overhead
-    this.flashlight.castShadow = false;
+  private flashlightShadows = false;
+
+  public setFlashlightShadows(enabled: boolean, size = 512): void {
+    this.flashlightShadows = enabled;
+    const shadow = this.flashlight.shadow;
+    if (shadow.mapSize.x !== size || !enabled) {
+      shadow.map?.dispose();
+      shadow.map = null;
+      shadow.mapSize.set(size, size);
+    }
+    shadow.camera.near = 0.35;
+    shadow.camera.far = this.flashlight.distance;
+    shadow.camera.updateProjectionMatrix();
+    shadow.bias = -0.00018;
+    shadow.normalBias = 0.018;
+    this.flashlight.castShadow = enabled && this.flashlightOn;
   }
 
   public setState(x: number, y: number, z: number, yaw: number): void {
@@ -134,6 +147,7 @@ export class PlayerController {
 
   public setFlashlight(on: boolean): void {
     this.flashlightOn = on;
+    this.flashlight.castShadow = this.flashlightShadows && on;
     this.flashlight.intensity = on ? 14.0 : 0;
     if (this.flashlightBeam) this.flashlightBeam.visible = on;
     if (this.flashlightTorch) this.flashlightTorch.visible = on;
@@ -273,7 +287,6 @@ export class PlayerController {
     } else {
       this.root.localToWorld(flashOrigin);
     }
-    this.flashlight.position.copy(flashOrigin);
 
     const lookDir = new THREE.Vector3(
       -Math.sin(this.camYaw) * Math.cos(this.camPitch) + swayX * 0.25,
@@ -281,6 +294,9 @@ export class PlayerController {
       -Math.cos(this.camYaw) * Math.cos(this.camPitch)
     ).normalize();
 
+    // Move the emitter ahead of the sleeve, even when walking backwards.
+    flashOrigin.addScaledVector(lookDir, 0.34);
+    this.flashlight.position.copy(flashOrigin);
     const desiredTarget = flashOrigin.clone().addScaledVector(lookDir, 12);
     this.flashAimPos.lerp(desiredTarget, Math.min(1, dt * 16));
     this.flashlightTarget.position.copy(this.flashAimPos);

@@ -421,7 +421,11 @@ export class UIManager {
     }
   }
 
+  private lastBoss = '';
+  private lastAbilities = '';
+
   private render(): void {
+    this.lastBoss = this.lastAbilities = '';
     this.clearHudRefs();
     this.root.innerHTML = '';
 
@@ -479,6 +483,9 @@ export class UIManager {
     const pct = Math.max(0, Math.min(100, (state.hp / state.maxHp) * 100));
     const status = state.stunned ? 'STUNNED!' : state.exposed ? 'EXPOSED (1.85× DMG)' : state.title;
     const phaseRoman = state.phase === 4 ? 'IV' : state.phase === 3 ? 'III' : state.phase === 2 ? 'II' : 'I';
+    const signature = [state.name, pct, status, phaseRoman, state.weaknessHint, state.accentHex].join('|');
+    if (this.lastBoss === signature) return;
+    this.lastBoss = signature;
     this.bossHudEl.innerHTML = `
       <div class="boss-hud-top">
         <span class="boss-name">${this.escape(state.name)}</span>
@@ -501,6 +508,9 @@ export class UIManager {
     this.abilityBar.style.display = anyUnlocked ? 'flex' : 'none';
     if (!anyUnlocked) return;
 
+    const signature = abilities.map(a => a.name + a.cooldown.toFixed(1) + (a.activeTimer > 0)).join('|');
+    if (this.lastAbilities === signature) return;
+    this.lastAbilities = signature;
     this.abilityBar.innerHTML = abilities
       .map((a) => {
         const readyPct = a.cooldown > 0 ? Math.max(0, 100 - (a.cooldown / a.maxCooldown) * 100) : 100;
@@ -767,13 +777,17 @@ export class UIManager {
           <select id="opt-quality">
             <option value="low" ${this.settings.quality === 'low' ? 'selected' : ''}>Low (Fastest)</option>
             <option value="medium" ${this.settings.quality === 'medium' ? 'selected' : ''}>Medium</option>
-            <option value="high" ${this.settings.quality === 'high' ? 'selected' : ''}>High (RTX 3050 1080p Recommended)</option>
+            <option value="high" ${this.settings.quality === 'high' ? 'selected' : ''}>High (Balanced)</option>
             <option value="ultra" ${this.settings.quality === 'ultra' ? 'selected' : ''}>Ultra (Max Realism)</option>
           </select>
         </div>
         <div class="setting-row">
-          <label for="opt-scale">Render Scale (<span id="opt-scale-val">${Math.round(this.settings.renderScale * 100)}%</span>)</label>
+          <label for="opt-scale">Render Scale Limit (<span id="opt-scale-val">${Math.round(this.settings.renderScale * 100)}%</span>)</label>
           <input id="opt-scale" type="range" min="0.6" max="1.25" step="0.05" value="${this.settings.renderScale}" />
+        </div>
+        <div class="setting-row">
+          <label for="opt-adaptive">Adaptive Resolution (target 60 FPS)</label>
+          <input id="opt-adaptive" type="checkbox" ${this.settings.adaptiveResolution ? 'checked' : ''} />
         </div>
         <div class="setting-row">
           <label for="opt-shadows">Shadow Quality</label>
@@ -782,12 +796,20 @@ export class UIManager {
             <option value="low" ${this.settings.shadowQuality === 'low' ? 'selected' : ''}>Low (512)</option>
             <option value="medium" ${this.settings.shadowQuality === 'medium' ? 'selected' : ''}>Medium (1024)</option>
             <option value="high" ${this.settings.shadowQuality === 'high' ? 'selected' : ''}>High (2048 + Flashlight Shadows)</option>
-            <option value="ultra" ${this.settings.shadowQuality === 'ultra' ? 'selected' : ''}>Ultra (2048 Soft PCF)</option>
+            <option value="ultra" ${this.settings.shadowQuality === 'ultra' ? 'selected' : ''}>Ultra (3072 + Flashlight Shadows)</option>
           </select>
         </div>
         <div class="setting-row">
-          <label for="opt-post">Cinematic Post-Processing (Grading, Grain, Vignette)</label>
+          <label for="opt-post">Post-Processing (AO, SSR, Bloom &amp; Grading)</label>
           <input id="opt-post" type="checkbox" ${this.settings.postProcessing ? 'checked' : ''} />
+        </div>
+        <div class="setting-row">
+          <label for="opt-ao">Screen-Space Ambient Occlusion (AO)</label>
+          <input id="opt-ao" type="checkbox" ${this.settings.ambientOcclusion ? 'checked' : ''} />
+        </div>
+        <div class="setting-row">
+          <label for="opt-ssr">Screen-Space Reflections (SSR)</label>
+          <input id="opt-ssr" type="checkbox" ${this.settings.screenSpaceReflections ? 'checked' : ''} />
         </div>
         <div class="setting-row">
           <label for="opt-bloom">Bloom Glow</label>
@@ -803,7 +825,7 @@ export class UIManager {
         </div>
         <div class="setting-row">
           <label for="opt-dist">View Distance (<span id="opt-dist-val">${Math.round(this.settings.viewDistance)}m</span>)</label>
-          <input id="opt-dist" type="range" min="75" max="180" step="15" value="${this.settings.viewDistance}" />
+          <input id="opt-dist" type="range" min="75" max="180" step="5" value="${this.settings.viewDistance}" />
         </div>
         <div class="setting-row">
           <label for="opt-motion">Cinematic Camera Motion (Head-Bob &amp; Sway)</label>
@@ -846,12 +868,24 @@ export class UIManager {
       const val = (e.target as HTMLSelectElement).value as ShadowQuality;
       this.actions.onSettingsChange({ shadowQuality: val });
     });
-    backdrop.querySelector('#opt-post')?.addEventListener('change', (e) => {
-      this.actions.onSettingsChange({ postProcessing: (e.target as HTMLInputElement).checked });
-    });
-    backdrop.querySelector('#opt-bloom')?.addEventListener('change', (e) => {
-      this.actions.onSettingsChange({ bloom: (e.target as HTMLInputElement).checked });
-    });
+    const syncPostOptions = () => {
+      for (const id of ['ao', 'ssr', 'bloom']) {
+        const control = backdrop.querySelector<HTMLInputElement>('#opt-' + id)!;
+        control.disabled = !this.settings.postProcessing;
+        control.parentElement!.style.opacity = control.disabled ? '0.5' : '1';
+      }
+    };
+    syncPostOptions();
+    const switches = {
+      post: 'postProcessing', adaptive: 'adaptiveResolution', ao: 'ambientOcclusion',
+      ssr: 'screenSpaceReflections', bloom: 'bloom'
+    } as const;
+    for (const [id, key] of Object.entries(switches)) {
+      backdrop.querySelector('#opt-' + id)?.addEventListener('change', (e) => {
+        this.actions.onSettingsChange({ [key]: (e.target as HTMLInputElement).checked });
+        syncPostOptions();
+      });
+    }
     backdrop.querySelector('#opt-fog')?.addEventListener('change', (e) => {
       const val = (e.target as HTMLSelectElement).value as 'low' | 'medium' | 'high';
       this.actions.onSettingsChange({ fogQuality: val });

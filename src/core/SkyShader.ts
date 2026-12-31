@@ -28,7 +28,9 @@ export function createAtmosphericSkyMaterial(): THREE.ShaderMaterial {
       void main() {
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldDir = normalize(wp.xyz);
-        gl_Position = projectionMatrix * viewMatrix * wp;
+        // The sky lies at the far plane even with short camera distances.
+        vec4 clip = projectionMatrix * vec4(mat3(viewMatrix) * wp.xyz, 1.);
+        gl_Position = clip.xyww;
       }
     `,
     fragmentShader: /* glsl */ `
@@ -117,6 +119,8 @@ export function createAtmosphericSkyMaterial(): THREE.ShaderMaterial {
         }
 
         gl_FragColor = vec4(sky, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `
   });

@@ -18,7 +18,7 @@ export interface WetReflectiveFloorOptions {
 }
 
 /**
- * High-performance AAA Wet Reflective Floor Shader (GLSL).
+ * Wet floor shading with directional and flashlight shadows.
  * Recreates the signature survival-horror rain-slick road & wet corridor reflections:
  * - Procedural puddle mask (dry rough patches vs. mirror-smooth wet pools)
  * - Animated micro-raindrop splash ripples on puddle surfaces
@@ -41,7 +41,9 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
   }
 
   return new THREE.ShaderMaterial({
+    lights: true,
     uniforms: {
+      ...THREE.UniformsUtils.clone(THREE.UniformsLib.lights),
       uTime: { value: 0 },
       uWetness: { value: opts.wetness },
       uBaseColor: { value: new THREE.Color(opts.baseColor) },
@@ -58,16 +60,24 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
       uFlashOn: { value: 0.0 }
     },
     vertexShader: /* glsl */ `
+      #include <common>
+      #include <shadowmap_pars_vertex>
       varying vec3 vWorldPos;
       varying vec2 vUv;
       void main() {
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
+        vec4 worldPosition = wp;
+        vec3 transformedNormal = normalize(normalMatrix * normal);
+        #include <shadowmap_vertex>
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
     fragmentShader: /* glsl */ `
+      #include <common>
+      #include <packing>
+      #include <shadowmap_pars_fragment>
       uniform float uTime;
       uniform float uWetness;
       uniform vec3 uBaseColor;
@@ -138,7 +148,7 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
           vec2 local = fract(wp * 2.2) - 0.5;
           float phase = fract(uTime * 1.15 + hash(cell) * 6.28);
           float d = length(local);
-          float ring = smoothstep(0.05, 0.0, abs(d - phase * 0.42)) * (1.0 - phase);
+          float ring = (1.0 - smoothstep(0.0, 0.05, abs(d - phase * 0.42))) * (1.0 - phase);
           ripple = ring * puddleMask * 0.35;
         }
 
@@ -155,6 +165,16 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
         // Darkened wet base albedo
         vec3 albedo = mix(uBaseColor, uPuddleColor, puddleMask * 0.72) * tilePattern;
         vec3 col = albedo * mix(0.42, 0.22, uWetness);
+
+        float keyShadow = 1.;
+        #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+          DirectionalLightShadow sun = directionalLightShadows[0];
+          keyShadow = getShadow(directionalShadowMap[0], sun.shadowMapSize, sun.shadowIntensity,
+                                sun.shadowBias, sun.shadowRadius, vDirectionalShadowCoord[0]);
+        #endif
+        // Daylight bounces off dry paving. Night lighting is dominated by fixtures.
+        col += albedo * (1. - uWetness) * (0.32 + 1.65 * keyShadow);
+        col *= mix(0.68, 1., keyShadow);
 
         // Ambient sky / moon reflection in puddles
         col += uSkyReflect * fresnel * (0.14 + puddleMask * 0.85);
@@ -187,6 +207,11 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
           float fDist = length(toF);
           vec3 fDir = toF / max(fDist, 0.001);
           float spot = smoothstep(0.76, 0.94, dot(fDir, normalize(uFlashDir)));
+          #if defined(USE_SHADOWMAP) && NUM_SPOT_LIGHT_SHADOWS > 0
+            SpotLightShadow torch = spotLightShadows[0];
+            spot *= getShadow(spotShadowMap[0], torch.shadowMapSize, torch.shadowIntensity,
+                              torch.shadowBias, torch.shadowRadius, vSpotLightCoord[0]);
+          #endif
           float fAtten = 1.0 / (1.0 + 0.03 * fDist * fDist);
           col += (albedo * 1.35 + vec3(0.32, 0.28, 0.22) * (0.2 + puddleMask * 0.9)) * spot * fAtten * 1.65;
         }
@@ -196,7 +221,11 @@ export function createWetReflectiveFloorMaterial(opts: WetReflectiveFloorOptions
         float fogAmt = 1.0 - exp(-uFogDensity * uFogDensity * camDist * camDist);
         col = mix(col, uFogColor, clamp(fogAmt, 0.0, 0.96));
 
-        gl_FragColor = vec4(col, 1.0);
+        // The compositor reads inverse gloss from opaque alpha. Keep dry roads matte.
+        float gloss = clamp(uWetness * (0.24 + 0.76 * puddleMask), 0., 0.92);
+        gl_FragColor = vec4(col, 1.0 - gloss);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `
   });

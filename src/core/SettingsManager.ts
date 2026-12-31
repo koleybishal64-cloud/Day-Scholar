@@ -8,6 +8,9 @@ export const DEFAULT_SETTINGS: GameSettings = {
   shadowQuality: 'high',
   postProcessing: true,
   bloom: true,
+  ambientOcclusion: true,
+  screenSpaceReflections: true,
+  adaptiveResolution: true,
   fogQuality: 'high',
   viewDistance: 150,
   cameraMotion: true,
@@ -22,6 +25,9 @@ export function settingsForQualityPreset(quality: GraphicsQuality): Partial<Game
     return {
       quality,
       renderScale: 0.75,
+      ambientOcclusion: false,
+      screenSpaceReflections: false,
+      adaptiveResolution: true,
       shadowQuality: 'off',
       postProcessing: false,
       bloom: false,
@@ -33,6 +39,9 @@ export function settingsForQualityPreset(quality: GraphicsQuality): Partial<Game
     return {
       quality,
       renderScale: 0.9,
+      ambientOcclusion: true,
+      screenSpaceReflections: false,
+      adaptiveResolution: true,
       shadowQuality: 'medium',
       postProcessing: true,
       bloom: false,
@@ -44,6 +53,9 @@ export function settingsForQualityPreset(quality: GraphicsQuality): Partial<Game
     return {
       quality,
       renderScale: 1.15,
+      ambientOcclusion: true,
+      screenSpaceReflections: true,
+      adaptiveResolution: true,
       shadowQuality: 'ultra',
       postProcessing: true,
       bloom: true,
@@ -57,6 +69,9 @@ export function settingsForQualityPreset(quality: GraphicsQuality): Partial<Game
     shadowQuality: 'high',
     postProcessing: true,
     bloom: true,
+    ambientOcclusion: true,
+    screenSpaceReflections: true,
+    adaptiveResolution: true,
     fogQuality: 'high',
     viewDistance: 150
   };
@@ -103,6 +118,10 @@ export class SettingsManager {
             : DEFAULT_SETTINGS.shadowQuality,
         postProcessing:
           typeof parsed.postProcessing === 'boolean' ? parsed.postProcessing : DEFAULT_SETTINGS.postProcessing,
+        ambientOcclusion: typeof parsed.ambientOcclusion === 'boolean' ? parsed.ambientOcclusion : parsed.quality !== 'low',
+        screenSpaceReflections: typeof parsed.screenSpaceReflections === 'boolean'
+          ? parsed.screenSpaceReflections : parsed.quality !== 'low' && parsed.quality !== 'medium',
+        adaptiveResolution: parsed.adaptiveResolution !== false,
         bloom: typeof parsed.bloom === 'boolean' ? parsed.bloom : DEFAULT_SETTINGS.bloom,
         fogQuality:
           parsed.fogQuality === 'low' || parsed.fogQuality === 'medium' || parsed.fogQuality === 'high'
