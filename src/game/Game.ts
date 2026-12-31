@@ -77,6 +77,11 @@ import {
 } from '../types';
 import { UIManager } from '../ui/UIManager';
 
+interface StaticVisibilityChunk {
+  object: THREE.Object3D;
+  localBounds: THREE.Box3;
+}
+
 interface ActiveScene {
   group?: THREE.Group;
   getInteractables(): Interactable[];
@@ -96,6 +101,24 @@ export class Game {
   private readonly sharedPbr: PbrDetailMaps;
   private activeWetFloors: THREE.ShaderMaterial[] = [];
   private damagePostPulse = 0;
+
+  // Rendering-only visibility optimization; never hides gameplay entities.
+  private readonly visibilityChunks: StaticVisibilityChunk[] = [];
+  private readonly hiddenRenderChunks: THREE.Object3D[] = [];
+  private readonly cameraFrustum = new THREE.Frustum();
+  private readonly viewProjection = new THREE.Matrix4();
+  private readonly worldChunkBounds = new THREE.Box3();
+  private readonly inverseChunkMatrix = new THREE.Matrix4();
+
+  // Dynamic render resolution. The player's render scale is the upper bound.
+  private baseRenderRatio = 1;
+  private adaptiveRenderRatio = 0;
+  private adaptiveSeconds = 0;
+  private adaptiveFrames = 0;
+  private slowWindows = 0;
+  private fastWindows = 0;
+  private composerConfig = '';
+  private readonly renderBufferSize = new THREE.Vector2();
 
   private readonly settingsManager = new SettingsManager();
   private readonly saveManager = new SaveManager();
@@ -246,7 +269,7 @@ export class Game {
     this.audio.dispose();
     this.envLighting.dispose();
     this.sharedPbr.dispose();
-    this.composer?.dispose();
+    this.disposePostProcessing();
     this.renderer.dispose();
   }
 
@@ -302,6 +325,9 @@ export class Game {
   }
 
   private loadScene(id: SceneId, showPlayer = true): void {
+    this.restoreRenderVisibility();
+    this.visibilityChunks.length = 0;
+    this.resetAdaptiveSamples();
     this.clearActiveBoss();
     if (this.activeScene) {
       this.activeScene.dispose();
@@ -793,6 +819,7 @@ export class Game {
             : 'subterranean';
       applyPbrDetailPass(this.activeScene.group, this.sharedPbr, envKind, this.scene);
     }
+    this.rebuildVisibilityChunks();
     this.syncEnvironmentLighting();
     this.applyQualityPreset();
   }
@@ -2643,6 +2670,10 @@ export class Game {
   }
 
   private updateSettings(patch: Partial<GameSettings>): void {
+    if ('quality' in patch || 'renderScale' in patch) {
+      this.adaptiveRenderRatio = 0;
+      this.resetAdaptiveSamples();
+    }
     this.settings = this.settingsManager.update(patch);
     this.audio.setVolume(this.settings.volume);
     this.ui.setSettings(this.settings);
@@ -2654,7 +2685,11 @@ export class Game {
     // Cap pixel ratio cleanly (prevents Windows 150% DPI scaling from forcing 1620p lag!)
     const cap = this.settings.quality === 'ultra' ? 1.25 : 1.0;
     const basePr = Math.min(window.devicePixelRatio || 1, cap);
-    this.renderer.setPixelRatio(Math.max(0.6, basePr * (this.settings.renderScale || 1.0)));
+    this.baseRenderRatio = Math.max(0.6, basePr * (this.settings.renderScale || 1.0));
+    const currentRatio = this.adaptiveRenderRatio > 0
+      ? Math.min(this.baseRenderRatio, this.adaptiveRenderRatio)
+      : this.baseRenderRatio;
+    this.setAdaptiveRenderRatio(Math.max(0.6, currentRatio));
 
     const shadowMapSizes: Record<GameSettings['shadowQuality'], number> = {
       off: 512,
@@ -2676,9 +2711,15 @@ export class Game {
       this.camera.updateProjectionMatrix();
     }
 
-    // Fast Post-Processing Composer (half-res Bloom = 4x faster GPU + single-tap Horror Grade!)
+    // Rebuild only when the configuration actually changes. This avoids
+    // reallocating large GPU render targets on scene loads or volume changes.
+    const config = this.settings.postProcessing
+      ? `on:${this.settings.bloom}:${this.settings.quality}`
+      : 'off';
+    if (config === this.composerConfig) return;
+    this.disposePostProcessing();
+    this.composerConfig = config;
     if (this.settings.postProcessing) {
-      this.composer?.dispose();
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
 
@@ -2696,13 +2737,143 @@ export class Game {
 
       this.gradePass = createHorrorGradePass();
       this.composer.addPass(this.gradePass);
-      this.composer.setSize(window.innerWidth, window.innerHeight);
-    } else if (this.composer) {
-      this.composer.dispose();
-      this.composer = null;
-      this.bloomPass = null;
-      this.gradePass = null;
+      this.composer.setPixelRatio(this.adaptiveRenderRatio);
+      this.composer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight));
     }
+  }
+
+  private disposePostProcessing(): void {
+    this.bloomPass?.dispose();
+    this.gradePass?.dispose();
+    this.composer?.dispose();
+    this.composer = null;
+    this.bloomPass = null;
+    this.gradePass = null;
+    this.composerConfig = '';
+  }
+
+  private resetAdaptiveSamples(): void {
+    this.adaptiveSeconds = 0;
+    this.adaptiveFrames = 0;
+    this.slowWindows = 0;
+    this.fastWindows = 0;
+  }
+
+  private setAdaptiveRenderRatio(ratio: number): void {
+    const next = THREE.MathUtils.clamp(ratio, 0.6, this.baseRenderRatio);
+    this.adaptiveRenderRatio = next;
+    if (Math.abs(this.renderer.getPixelRatio() - next) < 0.001) return;
+    this.renderer.setPixelRatio(next);
+    // Keep the post-processing targets at the same actual pixel resolution.
+    this.composer?.setPixelRatio(next);
+  }
+
+  private updateAdaptiveResolution(rawDt: number): void {
+    // Ignore tab switches and menus; adjust from actual gameplay frame timing.
+    if (this.mode !== 'playing' || this.isTransitioning ||
+        document.hidden || rawDt <= 0 || rawDt > 0.5) {
+      this.resetAdaptiveSamples();
+      return;
+    }
+    this.adaptiveSeconds += rawDt;
+    this.adaptiveFrames++;
+    if (this.adaptiveSeconds < 1.0) return;
+    const fps = this.adaptiveFrames / this.adaptiveSeconds;
+    this.adaptiveSeconds = 0;
+    this.adaptiveFrames = 0;
+    if (fps < 53) {
+      this.slowWindows++;
+      this.fastWindows = 0;
+    } else if (fps >= 58.5) {
+      this.fastWindows++;
+      this.slowWindows = 0;
+    } else {
+      this.slowWindows = 0;
+      this.fastWindows = 0;
+    }
+    // Hysteresis avoids constant resolution changes around the target.
+    if (this.slowWindows >= 2) {
+      const previous = this.adaptiveRenderRatio;
+      this.setAdaptiveRenderRatio(Math.max(0.6, previous * 0.9));
+      if (this.adaptiveRenderRatio < previous - 0.001) {
+        console.debug('[Day Scholar] Adaptive render scale:', this.adaptiveRenderRatio.toFixed(2));
+      }
+      this.slowWindows = 0;
+    } else if (this.fastWindows >= 5) {
+      this.setAdaptiveRenderRatio(Math.min(this.baseRenderRatio, this.adaptiveRenderRatio + 0.05));
+      this.fastWindows = 0;
+    }
+  }
+
+  private rebuildVisibilityChunks(): void {
+    this.visibilityChunks.length = 0;
+    const root = this.activeScene?.group;
+    if (!root) return;
+
+    // Only known static decorative groups and explicitly marked static
+    // visual chunks are eligible. Player, NPCs, bosses, lights, interactive
+    // meshes, collision data and shadow casters remain untouched.
+    const candidates = new Set<THREE.Object3D>();
+    const decor = root.getObjectByName('aaa_realism_decor');
+    if (decor) {
+      for (const child of decor.children) {
+        if (child instanceof THREE.Group) candidates.add(child);
+      }
+    }
+    root.traverse((object) => {
+      if (object instanceof THREE.Group && object.userData.performanceStatic === true) {
+        candidates.add(object);
+      }
+    });
+    root.updateWorldMatrix(true, true);
+    for (const object of candidates) {
+      let meshCount = 0;
+      let safe = object !== root;
+      object.traverse((child) => {
+        if (child instanceof THREE.Light || child instanceof THREE.SkinnedMesh ||
+            child.castShadow || child.userData.performanceStatic === false) {
+          safe = false;
+        }
+        if (child instanceof THREE.Mesh) {
+          meshCount++;
+          const materials = Array.isArray(child.material) ? child.material : [child.material];
+          if (materials.some((material) => material instanceof THREE.ShaderMaterial)) safe = false;
+          if (!child.frustumCulled) safe = false;
+        }
+      });
+      if (!safe || meshCount < 3) continue;
+
+      // Box computed at scene load, stored in local coordinates. This remains
+      // conservative if the static group itself is rotated or translated.
+      const bounds = new THREE.Box3().setFromObject(object);
+      if (bounds.isEmpty()) continue;
+      this.inverseChunkMatrix.copy(object.matrixWorld).invert();
+      bounds.applyMatrix4(this.inverseChunkMatrix);
+      bounds.expandByScalar(0.75);
+      this.visibilityChunks.push({ object, localBounds: bounds });
+    }
+    console.debug('[Day Scholar] Static visual chunks:', this.visibilityChunks.length);
+  }
+
+  private applyRenderVisibility(): void {
+    if (this.visibilityChunks.length === 0) return;
+    this.camera.updateMatrixWorld(true);
+    this.viewProjection.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    this.cameraFrustum.setFromProjectionMatrix(this.viewProjection);
+    for (const chunk of this.visibilityChunks) {
+      if (!chunk.object.visible || !chunk.object.parent) continue;
+      chunk.object.updateWorldMatrix(true, false);
+      this.worldChunkBounds.copy(chunk.localBounds).applyMatrix4(chunk.object.matrixWorld);
+      if (!this.cameraFrustum.intersectsBox(this.worldChunkBounds)) {
+        chunk.object.visible = false;
+        this.hiddenRenderChunks.push(chunk.object);
+      }
+    }
+  }
+
+  private restoreRenderVisibility(): void {
+    for (const object of this.hiddenRenderChunks) object.visible = true;
+    this.hiddenRenderChunks.length = 0;
   }
 
   private addInventoryItem(item: InventoryItem): void {
@@ -3480,12 +3651,20 @@ export class Game {
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
     this.elapsed += dt;
 
-    this.fpsAccum += dt;
-    this.fpsFrames += 1;
-    if (this.fpsAccum >= 0.4) {
-      this.fpsDisplay = this.fpsFrames / this.fpsAccum;
-      this.fpsAccum = 0;
-      this.fpsFrames = 0;
+    // Physics uses a clamped delta; FPS must use the real elapsed time.
+    if (rawDt > 0 && !document.hidden) {
+      if (rawDt > 2) {
+        this.fpsAccum = 0;
+        this.fpsFrames = 0;
+      } else {
+        this.fpsAccum += rawDt;
+        this.fpsFrames += 1;
+        if (this.fpsAccum >= 0.4) {
+          this.fpsDisplay = this.fpsFrames / this.fpsAccum;
+          this.fpsAccum = 0;
+          this.fpsFrames = 0;
+        }
+      }
     }
 
     // Global mute shortcut [M] works anytime
@@ -4059,7 +4238,8 @@ export class Game {
     if (this.gradePass) {
       const u = this.gradePass.uniforms;
       u.uTime.value = this.elapsed;
-      u.uResolution.value.set(window.innerWidth, window.innerHeight);
+      this.renderer.getDrawingBufferSize(this.renderBufferSize);
+      u.uResolution.value.copy(this.renderBufferSize);
       const horrorAmt =
         this.currentSceneId === 'bedroom' ||
         this.currentSceneId === 'bus_stop' ||
@@ -4078,10 +4258,18 @@ export class Game {
       u.uGrainIntensity.value = this.settings.fogQuality === 'low' ? 0.015 : 0.028;
     }
 
-    if (this.composer) {
-      this.composer.render();
-    } else {
-      this.renderer.render(this.scene, this.camera);
+    this.updateAdaptiveResolution(rawDt);
+    // Last operation before rendering: camera visibility only. Restore every
+    // object's original visible state before the next gameplay update.
+    try {
+      this.applyRenderVisibility();
+      if (this.composer) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    } finally {
+      this.restoreRenderVisibility();
     }
 
     this.input.endFrame();

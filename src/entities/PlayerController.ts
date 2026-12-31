@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { AudioManager } from '../core/AudioManager';
 import type { CollisionWorld } from '../core/CollisionWorld';
 import { createContactShadowDisc, createVolumetricCone } from '../core/GraphicsPipeline';
@@ -44,6 +45,21 @@ export class PlayerController {
   public flashlightOn = false;
   public currentSurface: SurfaceType = 'concrete';
 
+  // Keep the original procedural model as a loading/error fallback.
+  private readonly primitiveVisual = new THREE.Group();
+  private modelMixer: THREE.AnimationMixer | null = null;
+  private readonly modelActions = new Map<string, THREE.AnimationAction>();
+  private activeModelAction: THREE.AnimationAction | null = null;
+  private fadingModelAction: THREE.AnimationAction | null = null;
+  private modelFadeRemaining = 0;
+  private modelTorch: THREE.Mesh | null = null;
+  private modelHead: THREE.Bone | null = null;
+  private readonly torchWorldRotation = new THREE.Quaternion();
+  private readonly torchParentRotation = new THREE.Quaternion();
+  private readonly torchAxis = new THREE.Vector3(0, 1, 0);
+  private readonly modelHeadAdjustment = new THREE.Quaternion();
+  private readonly modelHeadEuler = new THREE.Euler();
+
   private headGroup!: THREE.Group;
   private torsoGroup!: THREE.Group;
   private leftArm!: THREE.Group;
@@ -85,6 +101,8 @@ export class PlayerController {
     this.flashlightBeam = createVolumetricCone(0xffe9c2, 1.9, 8.2, 0.055, true);
     this.flashlightBeam.visible = false;
     scene.add(this.flashlightBeam);
+
+    this.loadRealisticModel();
   }
 
   public setFlashlightShadows(_enabled: boolean): void {
@@ -119,6 +137,7 @@ export class PlayerController {
     this.flashlight.intensity = on ? 14.0 : 0;
     if (this.flashlightBeam) this.flashlightBeam.visible = on;
     if (this.flashlightTorch) this.flashlightTorch.visible = on;
+    if (this.modelTorch) this.modelTorch.visible = on;
   }
 
   public toggleFlashlight(audio: AudioManager): void {
@@ -249,7 +268,11 @@ export class PlayerController {
     const swayX = Math.sin(elapsed * (isMoving ? 6.5 : 1.8)) * (isMoving ? 0.04 : 0.012);
     const swayY = Math.cos(elapsed * (isMoving ? 13.0 : 2.3)) * (isMoving ? 0.03 : 0.012);
     const flashOrigin = new THREE.Vector3(0.22, 1.24 - this.crouchLerp * 0.34, 0.32);
-    this.root.localToWorld(flashOrigin);
+    if (this.modelTorch && this.flashlightOn) {
+      this.modelTorch.getWorldPosition(flashOrigin);
+    } else {
+      this.root.localToWorld(flashOrigin);
+    }
     this.flashlight.position.copy(flashOrigin);
 
     const lookDir = new THREE.Vector3(
@@ -261,6 +284,12 @@ export class PlayerController {
     const desiredTarget = flashOrigin.clone().addScaledVector(lookDir, 12);
     this.flashAimPos.lerp(desiredTarget, Math.min(1, dt * 16));
     this.flashlightTarget.position.copy(this.flashAimPos);
+    // Aim the hand-held prop in the same world direction as the existing spotlight.
+    if (this.modelTorch?.parent && this.flashlightOn) {
+      this.modelTorch.parent.getWorldQuaternion(this.torchParentRotation);
+      this.torchWorldRotation.setFromUnitVectors(this.torchAxis, lookDir);
+      this.modelTorch.quaternion.copy(this.torchParentRotation.invert()).multiply(this.torchWorldRotation);
+    }
 
     if (this.flashlightBeam && this.flashlightOn) {
       const aimDir = this.flashAimPos.clone().sub(flashOrigin).normalize();
@@ -317,6 +346,11 @@ export class PlayerController {
     audio: AudioManager
   ): void {
     this.crouchLerp = THREE.MathUtils.lerp(this.crouchLerp, this.isCrouching ? 1 : 0, Math.min(1, dt * 10));
+
+    if (this.modelMixer) {
+      this.animateRealisticModel(dt, elapsed, isMoving, isInjured, atmosphere, audio);
+      return;
+    }
 
     if (isMoving && this.isGrounded) {
       const cycleSpeed = this.isCrouching ? 5.6 : this.isSprinting ? 12.2 : isInjured ? 6.4 : 8.2;
@@ -401,6 +435,169 @@ export class PlayerController {
     this.headGroup.rotation.x = THREE.MathUtils.clamp(-this.camPitch * 0.28, -0.25, 0.25);
   }
 
+
+  private loadRealisticModel(): void {
+    // Resolve against the page URL so deployments under a subfolder also work.
+    const url = new URL('models/characters/player.glb', document.baseURI).href;
+    new GLTFLoader().load(
+      url,
+      (gltf) => {
+        const model = gltf.scene;
+        model.name = 'DevRealisticVisual';
+        // The supplied GLB is authored in metres, feet at the origin,
+        // standing height 1.78 m and facing +Z, matching bodyPivot.
+        model.traverse((object) => {
+          if (object instanceof THREE.Mesh) {
+            // Limit costly shadow casting to major opaque character surfaces.
+            object.castShadow = !/brow|eye|hair|lanyard|header|print|photo|webbing/i.test(object.name);
+            object.receiveShadow = true;
+            if (object instanceof THREE.SkinnedMesh) {
+              // Prevent animated limbs from being incorrectly culled.
+              object.frustumCulled = false;
+            }
+          }
+        });
+
+        const mixer = new THREE.AnimationMixer(model);
+        const actions = new Map<string, THREE.AnimationAction>();
+        for (const sourceClip of gltf.animations) {
+          const clip = sourceClip.clone();
+          const key = clip.name.trim().toLowerCase();
+          if (key === 'jump') {
+            // CollisionWorld already moves the root vertically. Keep the jump
+            // pose but suppress the authored pelvis translation to avoid a
+            // second simulated jump inside the visual character.
+            for (const track of clip.tracks) {
+              if (/pelvis.*\.position$/i.test(track.name) && track.getValueSize() === 3) {
+                const x = track.values[0], y = track.values[1], z = track.values[2];
+                for (let i = 0; i < track.values.length; i += 3) {
+                  track.values[i] = x; track.values[i + 1] = y; track.values[i + 2] = z;
+                }
+              }
+            }
+          }
+          const action = mixer.clipAction(clip);
+          if (key === 'jump') {
+            action.setLoop(THREE.LoopOnce, 1);
+            action.clampWhenFinished = true;
+          } else {
+            action.setLoop(THREE.LoopRepeat, Infinity);
+          }
+          actions.set(key, action);
+        }
+        if (!actions.has('idle')) {
+          console.warn('[Day Scholar] player.glb has no Idle clip. Keeping the original player.');
+          return;
+        }
+
+        // Attach a lightweight clone of the original torch mesh to the
+        // character's right hand; no extra light or shadow pass is created.
+        let hand: THREE.Bone | null = null;
+        let head: THREE.Bone | null = null;
+        model.traverse((object) => {
+          if (object instanceof THREE.Bone) {
+            if (/^hand_r$/i.test(object.name)) hand = object;
+            if (/^head$/i.test(object.name)) head = object;
+          }
+        });
+        if (hand && this.flashlightTorch) {
+          const torch = this.flashlightTorch.clone(true);
+          torch.position.set(0.018, 0.055, 0.015);
+          torch.rotation.set(0, 0, 0);
+          torch.castShadow = false;
+          torch.visible = this.flashlightOn;
+          (hand as THREE.Bone).add(torch);
+          this.modelTorch = torch;
+        }
+
+        this.bodyPivot.add(model);
+        this.modelMixer = mixer;
+        this.modelHead = head;
+        for (const [name, action] of actions) this.modelActions.set(name, action);
+        this.playModelAnimation('idle');
+        this.modelMixer.update(0);
+        this.primitiveVisual.visible = false;
+        console.info('[Day Scholar] Realistic player loaded:', [...actions.keys()].join(', '));
+      },
+      undefined,
+      (error) => {
+        console.warn('[Day Scholar] Could not load player.glb; original character retained.', error);
+      }
+    );
+  }
+
+  private playModelAnimation(name: string): void {
+    const next = this.modelActions.get(name) ?? this.modelActions.get('idle');
+    if (!next || this.activeModelAction === next) return;
+    if (this.fadingModelAction) {
+      this.fadingModelAction.stop();
+      this.fadingModelAction = null;
+    }
+    const previous = this.activeModelAction;
+    const fade = name === 'jump' ? 0.10 : 0.18;
+    next.reset().setEffectiveWeight(1).setEffectiveTimeScale(1).play();
+    if (previous) {
+      previous.fadeOut(fade);
+      next.fadeIn(fade);
+      this.fadingModelAction = previous;
+      this.modelFadeRemaining = fade;
+    }
+    // Match the original controller's jump duration (approximately 0.71 sec).
+    if (name === 'jump') next.setEffectiveTimeScale(next.getClip().duration / 0.71);
+    if (name === 'walk') next.setEffectiveTimeScale(1.15);
+    this.activeModelAction = next;
+  }
+
+  private animateRealisticModel(
+    dt: number,
+    elapsed: number,
+    isMoving: boolean,
+    isInjured: boolean,
+    atmosphere: AtmosphereMode,
+    audio: AudioManager
+  ): void {
+    let state = 'idle';
+    if (!this.isGrounded) state = 'jump';
+    else if (this.isCrouching) state = isMoving ? 'crouchwalk' : 'crouchidle';
+    else if (isMoving) state = this.isSprinting ? 'sprint' : 'walk';
+    else if (this.flashlightOn) state = 'flashlightidle';
+
+    this.playModelAnimation(state);
+    this.modelMixer?.update(dt);
+    if (this.fadingModelAction) {
+      this.modelFadeRemaining -= dt;
+      if (this.modelFadeRemaining <= 0) {
+        this.fadingModelAction.stop();
+        this.fadingModelAction = null;
+      }
+    }
+
+    // Preserve original movement-dependent footsteps and camera crouch logic.
+    if (isMoving && this.isGrounded) {
+      const stepInterval = this.isCrouching ? 0.56 : this.isSprinting ? 0.28 : 0.41;
+      this.stepTimer += dt;
+      if (this.stepTimer >= stepInterval) {
+        this.stepTimer = 0;
+        audio.playFootstep(this.currentSurface, this.isSprinting, this.isCrouching);
+      }
+    } else {
+      this.stepTimer = 0.22;
+    }
+
+    // Subtle nervous head turn without changing controller facing or camera.
+    // The authored animation tracks reset head pose every mixer update.
+    if (this.modelHead) {
+      const nervous = !isMoving && atmosphere === 'horror' && this.stats.stress > 55
+        ? Math.sin(elapsed * 1.15) * 0.10 : 0;
+      this.modelHeadEuler.set(
+        THREE.MathUtils.clamp(-this.camPitch * 0.12, -0.10, 0.10),
+        nervous, isInjured ? 0.035 : 0
+      );
+      this.modelHeadAdjustment.setFromEuler(this.modelHeadEuler);
+      this.modelHead.quaternion.multiply(this.modelHeadAdjustment);
+    }
+  }
+
   private buildDevModel(): void {
     const skinMat = new THREE.MeshPhysicalMaterial({
       color: 0xc9936c,
@@ -425,7 +622,8 @@ export class PlayerController {
 
     this.torsoGroup = new THREE.Group();
     this.torsoGroup.position.y = 0.9;
-    this.bodyPivot.add(this.torsoGroup);
+    this.bodyPivot.add(this.primitiveVisual);
+    this.primitiveVisual.add(this.torsoGroup);
 
     // Sculpted tapered torso & pelvis (organic capsule-based silhouette, not a sharp box!)
     const pelvis = new THREE.Mesh(new THREE.CylinderGeometry(0.185, 0.17, 0.16, 14), jeansMat);
@@ -564,7 +762,7 @@ export class PlayerController {
     const rightL = this.createArticulatedLeg(0.11, jeansMat, shoeMat, soleMat);
     this.rightLeg = rightL.thigh;
     this.rightShin = rightL.shin;
-    this.bodyPivot.add(this.leftLeg, this.rightLeg);
+    this.primitiveVisual.add(this.leftLeg, this.rightLeg);
   }
 
   private createArticulatedArm(
