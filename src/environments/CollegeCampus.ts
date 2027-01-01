@@ -68,6 +68,85 @@ export class CollegeCampus {
   private readonly frustum = new THREE.Frustum();
   private readonly projectionView = new THREE.Matrix4();
   private readonly influence = new THREE.Sphere();
+  private readonly solidOccluders: THREE.Box3[] = [];
+  private readonly occlusionTargets: { object: THREE.Object3D; bounds: THREE.Box3 }[] = [];
+  private readonly occlusionHidden: THREE.Object3D[] = [];
+  private readonly occlusionOrigin = new THREE.Vector3();
+  private readonly occlusionPoint = new THREE.Vector3();
+  private readonly occlusionHit = new THREE.Vector3();
+  private readonly occlusionRay = new THREE.Ray();
+
+  // Only solid, opaque outdoor building boxes are registered as blockers.
+  // All eight corners of a decorative object's expanded bounds must be
+  // hidden by a single blocker; partial visibility is intentionally kept.
+  private isFullyOccluded(bounds: THREE.Box3, blocker: THREE.Box3): boolean {
+    const ray = this.occlusionRay;
+    ray.origin.copy(this.occlusionOrigin);
+    for (let i = 0; i < 8; i++) {
+      this.occlusionPoint.set(
+        i & 1 ? bounds.max.x : bounds.min.x,
+        i & 2 ? bounds.max.y : bounds.min.y,
+        i & 4 ? bounds.max.z : bounds.min.z
+      );
+      ray.direction.subVectors(this.occlusionPoint, ray.origin);
+      const len = ray.direction.length();
+      if (len < 0.01) return false;
+      ray.direction.multiplyScalar(1 / len);
+      if (!ray.intersectBox(blocker, this.occlusionHit) ||
+          this.occlusionHit.distanceTo(ray.origin) >= len - 0.05) return false;
+    }
+    return true;
+  }
+
+  public applyDecorativeOcclusion(camera: THREE.PerspectiveCamera): void {
+    this.restoreDecorativeOcclusion();
+    if (!this.group.visible || this.occlusionTargets.length === 0) return;
+    camera.updateMatrixWorld(true);
+    camera.getWorldPosition(this.occlusionOrigin);
+    this.frustum.setFromProjectionMatrix(
+      this.projectionView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    );
+
+    for (const target of this.occlusionTargets) {
+      if (!target.object.visible || !this.frustum.intersectsBox(target.bounds)) continue;
+      for (const blocker of this.solidOccluders) {
+        // Do not cull near/inside an occluder: the camera near plane
+        // can clip its surface during a close camera movement.
+        if (blocker.distanceToPoint(this.occlusionOrigin) <= Math.max(0.35, camera.near * 2)) continue;
+        if (this.isFullyOccluded(target.bounds, blocker)) {
+          target.object.visible = false;
+          this.occlusionHidden.push(target.object);
+          break;
+        }
+      }
+    }
+  }
+
+  public restoreDecorativeOcclusion(): void {
+    for (const object of this.occlusionHidden) object.visible = true;
+    this.occlusionHidden.length = 0;
+  }
+
+  private registerOcclusionTargets(): void {
+    this.group.updateWorldMatrix(true, true);
+    this.group.traverse(object => {
+      if (object.userData.solidOccluder === true && object instanceof THREE.Mesh) {
+        // These are authored axis-aligned opaque boxes; shrink the bounds
+        // slightly to prevent silhouette-edge false culling.
+        const blocker = new THREE.Box3().setFromObject(object).expandByScalar(-0.12);
+        if (!blocker.isEmpty()) this.solidOccluders.push(blocker);
+      }
+      if (object.userData.decorativeOcclusion !== true) return;
+      let safe = true;
+      object.traverse(child => {
+        if (child.castShadow || child instanceof THREE.Light ||
+            child instanceof THREE.SkinnedMesh || child instanceof THREE.Points) safe = false;
+      });
+      if (!safe) return;
+      const bounds = new THREE.Box3().setFromObject(object).expandByScalar(0.08);
+      if (!bounds.isEmpty()) this.occlusionTargets.push({ object, bounds });
+    });
+  }
 
   // Three culls meshes automatically, but tests every visible point light for
   // every lit pixel. Cull the entire influence sphere, not just the bulb.
@@ -179,6 +258,7 @@ export class CollegeCampus {
 
     this.group.add(this.npcGroup);
     scene.add(this.group);
+    this.registerOcclusionTargets();
     this.applyAtmosphere('day');
   }
 
@@ -400,6 +480,7 @@ export class CollegeCampus {
   }
 
   public dispose(): void {
+    this.restoreDecorativeOcclusion();
     this.scene.remove(this.sunLight);
     this.scene.remove(this.hemiLight);
     this.scene.remove(this.group);
@@ -1804,25 +1885,34 @@ export class CollegeCampus {
     // Rows of student benches & desks inside Room 104
     const deskXs = [-3.6, 2.6];
     const deskZs = [-11.3, -9.2, -7.2];
+    const deskCount = deskXs.length * deskZs.length;
+    const deskTops = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 0.08, 0.72), woodMat, deskCount);
+    deskTops.name = 'classroom_desk_tops';
+    deskTops.castShadow = true;
+    deskTops.receiveShadow = true;
+    const deskFronts = new THREE.InstancedMesh(new THREE.BoxGeometry(2.5, 0.74, 0.08), metalMat, deskCount);
+    deskFronts.name = 'classroom_desk_fronts';
+    deskFronts.userData.decorativeOcclusion = true;
+    const deskSeats = new THREE.InstancedMesh(new THREE.BoxGeometry(2.5, 0.07, 0.42), woodMat, deskCount);
+    deskSeats.name = 'classroom_desk_seats';
+    deskSeats.userData.decorativeOcclusion = true;
+    const deskMatrix = new THREE.Matrix4();
+    let deskIndex = 0;
     deskXs.forEach((dx, xi) => {
       deskZs.forEach((dz, zi) => {
-        const deskTop = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.72), woodMat);
-        deskTop.position.set(dx, 1.18, dz);
-        deskTop.castShadow = true;
-        deskTop.receiveShadow = true;
-        this.group.add(deskTop);
-
-        const deskFront = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.74, 0.08), metalMat);
-        deskFront.position.set(dx, 0.8, dz - 0.28);
-        this.group.add(deskFront);
-
-        const seat = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.07, 0.42), woodMat);
-        seat.position.set(dx, 0.88, dz + 0.56);
-        this.group.add(seat);
-
+        deskTops.setMatrixAt(deskIndex, deskMatrix.makeTranslation(dx, 1.18, dz));
+        deskFronts.setMatrixAt(deskIndex, deskMatrix.makeTranslation(dx, 0.8, dz - 0.28));
+        deskSeats.setMatrixAt(deskIndex, deskMatrix.makeTranslation(dx, 0.88, dz + 0.56));
+        deskIndex++;
         this.collision.addBox(`desk_${xi}_${zi}`, dx, 0.9, dz + 0.1, 2.6, 1.0, 1.2);
       });
     });
+    for (const batch of [deskTops, deskFronts, deskSeats]) {
+      batch.instanceMatrix.needsUpdate = true;
+      batch.computeBoundingBox();
+      batch.computeBoundingSphere();
+      this.group.add(batch);
+    }
 
     // Two rotating ceiling fans inside Room 104
     [-2.4, 2.2].forEach((fx) => {
@@ -2108,6 +2198,7 @@ export class CollegeCampus {
       main.position.y = cfg.h * 0.5;
       main.castShadow = true;
       main.receiveShadow = true;
+      main.userData.solidOccluder = true;
       b.add(main);
 
       // Lower dado band & terracotta roof cornice
@@ -2121,6 +2212,9 @@ export class CollegeCampus {
       b.add(roof);
 
       // Multi-story framed windows (glowing selectively in Dusk / Horror Night!)
+      const windows = new THREE.Group();
+      windows.name = `${cfg.id}_windows`;
+      windows.userData.decorativeOcclusion = true;
       const floors = Math.max(2, Math.floor(cfg.h / 3.8));
       const span = cfg.faceDir === 'south' ? cfg.w : cfg.d;
       const cols = Math.max(3, Math.floor((span - 3) / 3.6));
@@ -2144,9 +2238,11 @@ export class CollegeCampus {
             win.position.set(-cfg.w * 0.5 - 0.04, wy, offset);
             win.rotation.y = -Math.PI / 2;
           }
-          b.add(win);
+          windows.add(win);
         }
       }
+
+      b.add(windows);
 
       // Pillared Entrance Porch & Illuminated Signboard
       const signTex = makeWingSign(cfg.title, cfg.sub, cfg.signBg);
@@ -2187,6 +2283,8 @@ export class CollegeCampus {
         });
         this.addPointLightFixture(cfg.x - cfg.w * 0.5 - 2.2, 3.5, cfg.z, 0xffcf8a, 9.0, 18, true);
       }
+      porchRoof.userData.decorativeOcclusion = true;
+      signMesh.userData.decorativeOcclusion = true;
       b.add(porchRoof, signMesh);
 
       this.group.add(b);
@@ -2489,10 +2587,14 @@ export class CollegeCampus {
     });
     const pipeRun = createOverheadPipeRun(22, 0x4b4642);
     pipeRun.position.set(0, 4.02, -5.2);
+    pipeRun.userData.performanceStatic = true;
+    pipeRun.userData.decorativeOcclusion = true;
     this.group.add(pipeRun);
 
     const sb = createSwitchboardProp();
     sb.position.set(-4.1, 1.9, -5.25);
+    sb.userData.performanceStatic = true;
+    sb.userData.decorativeOcclusion = true;
     this.group.add(sb);
 
     // Subtle atmospheric night rain streaks during Horror Night
@@ -2556,34 +2658,65 @@ export class CollegeCampus {
       { x: 30.5, z: 27.5, s: 1.15 }
     ];
 
+    // Batch nearby trees by spatial cell and material. Each batch receives
+    // its own bounding sphere so Three.js can cull off-camera cells.
+    // Keep the original tree silhouettes, transforms and collision boxes.
+    const trunkGeometry = new THREE.CylinderGeometry(0.24, 0.38, 3.8, 8);
+    const crownGeometry = new THREE.DodecahedronGeometry(1, 1);
+    const crownOffsets = [
+      [0, 4.4, 0, 2.05],
+      [-1.05, 3.9, 0.65, 1.45],
+      [1.1, 4.0, -0.5, 1.5],
+      [0.3, 5.2, 0.25, 1.4]
+    ];
+    const cells = new Map<string, { trunks: THREE.Matrix4[]; crowns: THREE.Matrix4[][] }>();
+    const transform = new THREE.Object3D();
+    const cellSize = 32;
     positions.forEach((t, idx) => {
-      const tree = new THREE.Group();
-      tree.position.set(t.x, 0, t.z);
-      tree.scale.setScalar(t.s);
+      const key = `${Math.floor((t.x + cellSize / 2) / cellSize)}:${Math.floor((t.z + cellSize / 2) / cellSize)}`;
+      let cell = cells.get(key);
+      if (!cell) {
+        cell = { trunks: [], crowns: [[], [], []] };
+        cells.set(key, cell);
+      }
+      transform.position.set(t.x, 1.9 * t.s, t.z);
+      transform.scale.setScalar(t.s);
+      transform.updateMatrix();
+      cell.trunks.push(transform.matrix.clone());
 
-      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.38, 3.8, 8), barkMat);
-      trunk.position.y = 1.9;
-      trunk.castShadow = true;
-      tree.add(trunk);
+      for (const [ox, oy, oz, r] of crownOffsets) {
+        transform.position.set(t.x + ox * t.s, oy * t.s, t.z + oz * t.s);
+        transform.scale.setScalar(r * t.s);
+        transform.updateMatrix();
+        cell.crowns[idx % leafMats.length].push(transform.matrix.clone());
+      }
 
-      const mat = leafMats[idx % leafMats.length];
-      const crownOffsets = [
-        [0, 4.4, 0, 2.05],
-        [-1.05, 3.9, 0.65, 1.45],
-        [1.1, 4.0, -0.5, 1.5],
-        [0.3, 5.2, 0.25, 1.4]
-      ];
-      crownOffsets.forEach(([ox, oy, oz, r]) => {
-        const blob = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 1), mat);
-        blob.position.set(ox, oy, oz);
-        blob.castShadow = true;
-        blob.receiveShadow = true;
-        tree.add(blob);
-      });
-
-      this.group.add(tree);
       this.collision.addBox(`tree_${idx}`, t.x, 1.8, t.z, 0.72 * t.s, 3.8, 0.72 * t.s);
     });
+
+    const addBatch = (
+      name: string, geometry: THREE.BufferGeometry, material: THREE.Material,
+      matrices: THREE.Matrix4[], receiveShadow: boolean
+    ): void => {
+      if (matrices.length === 0) return;
+      const batch = new THREE.InstancedMesh(geometry, material, matrices.length);
+      batch.name = name;
+      batch.castShadow = true;
+      batch.receiveShadow = receiveShadow;
+      batch.frustumCulled = true;
+      matrices.forEach((matrix, i) => batch.setMatrixAt(i, matrix));
+      batch.instanceMatrix.needsUpdate = true;
+      batch.computeBoundingBox();
+      batch.computeBoundingSphere();
+      this.group.add(batch);
+    };
+
+    for (const [key, cell] of cells) {
+      addBatch(`tree_trunks_${key}`, trunkGeometry, barkMat, cell.trunks, false);
+      cell.crowns.forEach((matrices, i) => {
+        addBatch(`tree_crowns_${key}_${i}`, crownGeometry, leafMats[i], matrices, true);
+      });
+    }
   }
 
   private addPointLightFixture(

@@ -4264,12 +4264,14 @@ export class Game {
     // object's original visible state before the next gameplay update.
     try {
       this.applyRenderVisibility();
+      this.campusRef?.applyDecorativeOcclusion(this.camera);
       if (this.composer) {
         this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
       }
     } finally {
+      this.campusRef?.restoreDecorativeOcclusion();
       this.restoreRenderVisibility();
     }
 
